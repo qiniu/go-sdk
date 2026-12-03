@@ -161,9 +161,9 @@ type VariableInjection struct {
 // 显式配置时，省略的字段视为 false，且至少一个字段为 true。
 type VariableInjectionLocation struct {
 	// Header 控制是否替换请求头值中的占位符。
-	Header *bool
+	Header bool
 	// Body 控制是否替换请求体中的占位符。需要扫描的请求体须未压缩且不超过 1 MiB。
-	Body *bool
+	Body bool
 }
 
 // MaskedVariableInjection 是环境变量注入的查询结果。
@@ -480,7 +480,7 @@ func sandboxInjectionSpecToAPI(spec SandboxInjectionSpec) (apis.SandboxInjection
 			Type:         apis.EnvironmentVariable,
 		}
 		if location := v.InjectionLocation; location != nil {
-			injection.InjectionLocation = &apis.VariableInjectionLocation{Header: location.Header, Body: location.Body}
+			injection.InjectionLocation = &apis.VariableInjectionLocation{Header: &location.Header, Body: &location.Body}
 		}
 		err = si.FromVariableInjection(injection)
 	}
@@ -593,7 +593,10 @@ func maskedSandboxInjectionFromAPI(inj apis.SandboxInjection) (MaskedSandboxInje
 		}
 		injection := &MaskedVariableInjection{SecretName: v.SecretName, AllowedHosts: v.AllowedHosts}
 		if location := v.InjectionLocation; location != nil {
-			injection.InjectionLocation = &VariableInjectionLocation{Header: location.Header, Body: location.Body}
+			injection.InjectionLocation = &VariableInjectionLocation{
+				Header: location.Header != nil && *location.Header,
+				Body:   location.Body != nil && *location.Body,
+			}
 		}
 		return MaskedSandboxInjection{EnvironmentVariable: injection}, nil
 	default:

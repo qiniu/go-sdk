@@ -118,7 +118,7 @@ func TestEnvironmentVariableInjection(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/sandboxes/sb-1/injections":
-			_, _ = w.Write([]byte(`{"injections":[{"type":"environment_variable","secret_name":"DEMO_TOKEN","allowed_hosts":["example.com"],"injection_location":{"header":false,"body":true}}]}`))
+			_, _ = w.Write([]byte(`{"injections":[{"type":"environment_variable","secret_name":"DEMO_TOKEN","allowed_hosts":["example.com"],"injection_location":{"body":true}}]}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/sandboxes",
 			r.Method == http.MethodPut && r.URL.Path == "/sandboxes/sb-1/injections":
 			var body struct {
@@ -150,8 +150,7 @@ func TestEnvironmentVariableInjection(t *testing.T) {
 	sb, err := c.Create(ctx, CreateParams{TemplateID: "tmpl", Injections: &specs})
 	require.NoError(t, err)
 
-	header, body := false, true
-	location := &VariableInjectionLocation{Header: &header, Body: &body}
+	location := &VariableInjectionLocation{Body: true}
 	injection.SecretValue = "demo-rotated"
 	injection.InjectionLocation = location
 	require.NoError(t, sb.UpdateInjections(ctx, specs))
