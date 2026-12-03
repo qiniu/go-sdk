@@ -183,10 +183,8 @@ func TestUpdatedControlPlaneRequests(t *testing.T) {
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"sandboxID":"sb-1","templateID":"tmpl","clientID":"c","envdAccessToken":"token","envdVersion":"1"}`))
 		case "/sandboxes/sb-1/pause":
-			assert.Equal(t, false, body["memory"])
-			assert.Equal(t, true, body["requireHealthyGuest"])
-			w.WriteHeader(http.StatusNotImplemented)
-			_, _ = w.Write([]byte(`{"message":"strict guest health checks are unsupported"}`))
+			assert.Equal(t, map[string]any{"memory": false}, body)
+			w.WriteHeader(http.StatusNoContent)
 		case "/templates":
 			_, _ = w.Write([]byte(`[{"templateID":"tmpl","maxCpuCount":8},{"templateID":"old"}]`))
 		case "/templates/tmpl":
@@ -208,13 +206,10 @@ func TestUpdatedControlPlaneRequests(t *testing.T) {
 	c, err := NewClient(&Config{Endpoint: server.URL})
 	require.NoError(t, err)
 	cpuCount, maxCPUCount := int32(2), int32(8)
-	memory, strict := false, true
+	memory := false
 	sb, err := c.Connect(context.Background(), "sb-1", ConnectParams{CPUCount: &cpuCount, Memory: &memory})
 	require.NoError(t, err)
-	err = sb.PauseWithParams(context.Background(), PauseParams{Memory: &memory, RequireHealthyGuest: &strict})
-	var apiErr *APIError
-	require.ErrorAs(t, err, &apiErr)
-	assert.Equal(t, http.StatusNotImplemented, apiErr.StatusCode)
+	require.NoError(t, sb.PauseWithParams(context.Background(), PauseParams{Memory: &memory}))
 	templates, err := c.ListTemplates(context.Background(), nil)
 	require.NoError(t, err)
 	require.Len(t, templates, 2)

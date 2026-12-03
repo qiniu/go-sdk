@@ -33,8 +33,8 @@
 //
 // Client 提供沙箱的创建、连接、查询和生命周期管理:
 //
-//   - [Client.Create] / [Client.CreateAndWait]: 创建沙箱（后者会轮询等待就绪）
-//   - [Client.CreateV2]: 创建启用 Envd 认证的沙箱，默认存活 300 秒。可调用 [Sandbox.WaitForReady] 等待就绪。
+//   - [Client.Create] / [Client.CreateAndWait]: 通过 v1 API 创建沙箱（后者会轮询等待就绪）。
+//   - [Client.CreateV2]: 创建启用 Envd 认证的沙箱，默认存活 300 秒。调用返回后可用 [Sandbox.WaitForReady] 等待进入 running 状态。
 //   - [Client.Connect]: 连接到已有沙箱，若已暂停则恢复；连接会延长但不会缩短沙箱 TTL
 //   - [Client.List]: 列出一页沙箱并返回下一页游标，支持按状态和元数据过滤
 //   - [Client.GetInfo] / [Client.GetInjections] / [Client.GetResources]: 查询沙箱状态和配置

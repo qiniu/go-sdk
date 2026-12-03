@@ -207,7 +207,9 @@ func (c *Client) Create(ctx context.Context, params CreateParams) (*Sandbox, err
 }
 
 // CreateV2 创建启用 Envd 认证的沙箱。模板必须支持 Envd 认证，默认存活时间为 300 秒。
-// 重试使用同一个幂等键和请求体。调用结果不确定时，使用原来的 [CreateParams.IdempotencyKey] 重试。
+// 服务端返回 Should-Retry: true 时，SDK 使用同一个幂等键和请求体自动重试。
+// 调用结果不确定时，先核对创建结果。服务端已开启幂等保护时，可用首次调用前保存的
+// [CreateParams.IdempotencyKey] 和原参数再试。
 func (c *Client) CreateV2(ctx context.Context, params CreateParams) (*Sandbox, error) {
 	if params.Secure != nil && !*params.Secure {
 		return nil, fmt.Errorf("CreateV2 requires authenticated Envd access; Secure cannot be false")
@@ -240,6 +242,12 @@ func (c *Client) createSandbox(ctx context.Context, params CreateParams, v2 bool
 	if v2 {
 		retryable = isCreateV2Retryable
 		retryAfter = apiRetryAfter
+		editors = append(editors, func(_ context.Context, req *http.Request) error {
+			// Idempotency-Key can cause net/http to replay requests on reused connections.
+			// The SDK retries only after the server confirms it is safe.
+			req.GetBody = nil
+			return nil
+		})
 	}
 	var created *apis.Sandbox
 	err = c.retryCallWithPolicy(ctx, func() error {
@@ -285,10 +293,7 @@ func (c *Client) createSandbox(ctx context.Context, params CreateParams, v2 bool
 
 func isCreateV2Retryable(err error) bool {
 	var apiErr *APIError
-	if errors.As(err, &apiErr) && apiErr.shouldRetry != nil {
-		return *apiErr.shouldRetry
-	}
-	return isRetryable(err)
+	return errors.As(err, &apiErr) && apiErr.shouldRetry != nil && *apiErr.shouldRetry
 }
 
 // Connect 通过 v2 接口连接到一个已有的沙箱；沙箱处于暂停状态时会被恢复。
@@ -501,9 +506,7 @@ func (c *Client) Pause(ctx context.Context, sandboxID string) error {
 
 // PauseWithParams 暂停指定沙箱；Memory=false 时仅保留文件系统，恢复后冷启动。
 func (c *Client) PauseWithParams(ctx context.Context, sandboxID string, params PauseParams) error {
-	resp, err := c.api.PauseSandboxWithResponse(ctx, sandboxID, apis.PauseSandboxJSONRequestBody{
-		Memory: params.Memory, RequireHealthyGuest: params.RequireHealthyGuest,
-	})
+	resp, err := c.api.PauseSandboxWithResponse(ctx, sandboxID, apis.PauseSandboxJSONRequestBody{Memory: params.Memory})
 	if err != nil {
 		return err
 	}

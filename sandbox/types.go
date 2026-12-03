@@ -70,7 +70,7 @@ type CreateParams struct {
 	Metadata *Metadata
 
 	// MCP 沙箱使用的 MCP 服务配置，可选。
-	MCP *map[string]any
+	MCP map[string]any
 
 	// Network 网络配置，可选。
 	Network *NetworkConfig
@@ -83,9 +83,9 @@ type CreateParams struct {
 	// 平台会在沙箱启动前完成资源物化（如 GitHub 仓库克隆）。
 	Resources *[]SandboxResourceSpec
 
-	// IdempotencyKey 幂等键，可选。默认自动生成。
-	// 同一团队内重试不确定的请求时使用相同的 Key 和请求体，
-	// 可保证不会重复创建沙箱。
+	// IdempotencyKey 是一次逻辑创建的幂等键。省略时，SDK 为本次调用生成键。
+	// 如需跨调用重试，请在首次创建前生成并保存键，重试时使用原键和原参数。
+	// CreateV2 的幂等保护由服务端启用。
 	IdempotencyKey string
 }
 
@@ -111,9 +111,6 @@ type AutoResumeConfig struct {
 type PauseParams struct {
 	// Memory 是否保存内存，默认 true。false 时仅保存文件系统，恢复会丢失进程和内存状态，且不能通过流量自动恢复。
 	Memory *bool
-
-	// RequireHealthyGuest 要求暂停前检查沙箱内系统的健康状态。当前服务端返回 501，且不会暂停沙箱。
-	RequireHealthyGuest *bool
 }
 
 // ConnectParams 连接沙箱的请求参数。
@@ -434,7 +431,7 @@ func (p *CreateParams) toAPI() (apis.CreateSandboxJSONRequestBody, error) {
 		Secure:              p.Secure,
 	}
 	if p.MCP != nil {
-		mcp := apis.Mcp(*p.MCP)
+		mcp := apis.Mcp(p.MCP)
 		body.Mcp = &mcp
 	}
 	if p.AutoResume != nil {
