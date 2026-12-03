@@ -3,6 +3,7 @@ package sandbox
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -26,6 +27,7 @@ type APIError struct {
 
 	retryAfter    time.Duration
 	hasRetryAfter bool
+	shouldRetry   *bool
 }
 
 // Error 实现 error 接口。
@@ -53,8 +55,19 @@ func newAPIError(resp *http.Response, body []byte) *APIError {
 		retryAfter:    retryAfter,
 		hasRetryAfter: hasRetryAfter,
 	}
+	if retry, err := strconv.ParseBool(resp.Header.Get("Should-Retry")); err == nil {
+		e.shouldRetry = &retry
+	}
 	e.Code, e.Message = parseAPIErrorBody(body)
 	return e
+}
+
+func apiRetryAfter(err error) (time.Duration, bool) {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.retryAfter, apiErr.hasRetryAfter
+	}
+	return 0, false
 }
 
 func parseRetryAfter(value string) (time.Duration, bool) {

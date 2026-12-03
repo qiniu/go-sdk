@@ -226,6 +226,9 @@ type PostInitJSONBody struct {
 	// CaCertPEM CA certificate in PEM format for MITM APIKEY protection to be injected into the sandbox system trust store
 	CaCertPEM *string `json:"caCertPEM,omitempty"`
 
+	// CPUCount Target number of online guest CPUs. Recorded only after the other init operations succeed, then applied asynchronously. Requests with an older timestamp do not change the target; equal timestamps are accepted and reapply init data. Out-of-range targets and failures to persist the target do not fail init: the response remains 204 and X-Envd-Cpus includes a rejected reason, with the previously accepted target preserved. Ignored on non-Linux systems and in non-Firecracker mode, where the header is absent.
+	CPUCount *int `json:"cpuCount,omitempty"`
+
 	// DefaultUser The default user to use for operations
 	DefaultUser *string `json:"defaultUser,omitempty"`
 

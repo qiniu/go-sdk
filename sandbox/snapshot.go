@@ -27,6 +27,33 @@ type SnapshotInfo struct {
 	SnapshotID string
 	// Names 快照模板的名称，可能包含命名空间。
 	Names []string
+
+	// 以下字段由 ListSnapshots 返回，服务端省略时为 nil。
+	BuildID            *string
+	CPUCount           *int32
+	MemoryMB           *int32
+	DiskSizeMB         *int32
+	CreatedAt          *time.Time
+	CapturedAt         *time.Time
+	ObjectStorageBytes *int64
+}
+
+func snapshotInfoFromAPI(item apis.SnapshotInfo) SnapshotInfo {
+	info := SnapshotInfo{
+		SnapshotID:         item.SnapshotID,
+		Names:              item.Names,
+		CPUCount:           item.CPUCount,
+		MemoryMB:           item.MemoryMB,
+		DiskSizeMB:         item.DiskSizeMB,
+		CreatedAt:          item.CreatedAt,
+		CapturedAt:         item.CapturedAt,
+		ObjectStorageBytes: item.ObjectStorageBytes,
+	}
+	if item.BuildID != nil {
+		id := item.BuildID.String()
+		info.BuildID = &id
+	}
+	return info
 }
 
 // ListSnapshotsParams 查询持久快照的过滤和分页参数。
@@ -68,9 +95,10 @@ func (c *Client) CreateSnapshot(ctx context.Context, sandboxID string, params Cr
 		if resp.JSON201 == nil {
 			return newAPIError(resp.HTTPResponse, resp.Body)
 		}
-		result = &SnapshotInfo{SnapshotID: resp.JSON201.SnapshotID, Names: resp.JSON201.Names}
+		info := snapshotInfoFromAPI(*resp.JSON201)
+		result = &info
 		return nil
-	}, isSnapshotRetryable, snapshotRetryAfter)
+	}, isSnapshotRetryable, apiRetryAfter)
 	return result, err
 }
 
@@ -87,14 +115,6 @@ func isSnapshotRetryable(err error) bool {
 		}
 	}
 	return isRetryableError(err)
-}
-
-func snapshotRetryAfter(err error) (time.Duration, bool) {
-	var apiErr *APIError
-	if errors.As(err, &apiErr) {
-		return apiErr.retryAfter, apiErr.hasRetryAfter
-	}
-	return 0, false
 }
 
 // CreateSnapshot 创建当前沙箱的持久快照。
@@ -117,7 +137,7 @@ func (c *Client) ListSnapshots(ctx context.Context, params *ListSnapshotsParams)
 	}
 	page := &SnapshotPage{Items: make([]SnapshotInfo, len(*resp.JSON200)), NextToken: resp.HTTPResponse.Header.Get("X-Next-Token")}
 	for i, item := range *resp.JSON200 {
-		page.Items[i] = SnapshotInfo{SnapshotID: item.SnapshotID, Names: item.Names}
+		page.Items[i] = snapshotInfoFromAPI(item)
 	}
 	return page, nil
 }

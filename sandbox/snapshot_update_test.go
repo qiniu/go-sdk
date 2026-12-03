@@ -46,7 +46,12 @@ func TestSnapshotRetryAndPagination(t *testing.T) {
 			assert.Equal(t, "sb-1", r.URL.Query().Get("sandboxID"))
 			assert.Equal(t, "cursor", r.URL.Query().Get("nextToken"))
 			w.Header().Set("X-Next-Token", "next")
-			_, _ = w.Write([]byte(`[{"snapshotID":"snap-1","names":[]}]`))
+			_, _ = w.Write([]byte(`[
+				{"snapshotID":"snap-1","names":["team/demo:v1"],"buildID":"00000000-0000-0000-0000-000000000001",
+				 "cpuCount":2,"memoryMB":1024,"diskSizeMB":8192,"createdAt":"2026-11-01T10:00:00Z",
+				 "capturedAt":"2026-11-02T10:00:00Z","objectStorageBytes":0},
+				{"snapshotID":"snap-2","names":[]}
+			]`))
 		default:
 			t.Errorf("unexpected path %s", r.URL.Path)
 			w.WriteHeader(404)
@@ -59,12 +64,105 @@ func TestSnapshotRetryAndPagination(t *testing.T) {
 	snap, err := c.CreateSnapshot(context.Background(), "sb-1", CreateSnapshotParams{Memory: &memory, Name: &name, IdempotencyKey: "capture-1"})
 	require.NoError(t, err)
 	assert.Equal(t, "snap-1", snap.SnapshotID)
+	assert.Nil(t, snap.BuildID)
 	assert.Equal(t, 2, calls)
 	id, cursor := "sb-1", "cursor"
 	page, err := c.ListSnapshots(context.Background(), &ListSnapshotsParams{SandboxID: &id, NextToken: &cursor})
 	require.NoError(t, err)
 	assert.Equal(t, "next", page.NextToken)
-	require.Len(t, page.Items, 1)
+	require.Len(t, page.Items, 2)
+	buildID := "00000000-0000-0000-0000-000000000001"
+	cpu, memoryMB, diskMB := int32(2), int32(1024), int32(8192)
+	createdAt := time.Date(2026, time.November, 1, 10, 0, 0, 0, time.UTC)
+	capturedAt := createdAt.Add(24 * time.Hour)
+	storageBytes := int64(0)
+	assert.Equal(t, SnapshotInfo{
+		SnapshotID: "snap-1", Names: []string{"team/demo:v1"}, BuildID: &buildID,
+		CPUCount: &cpu, MemoryMB: &memoryMB, DiskSizeMB: &diskMB,
+		CreatedAt: &createdAt, CapturedAt: &capturedAt, ObjectStorageBytes: &storageBytes,
+	}, page.Items[0])
+	assert.Equal(t, SnapshotInfo{SnapshotID: "snap-2", Names: []string{}}, page.Items[1])
+}
+
+func TestSandboxCreationSource(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/sandboxes/sb-1":
+			_, _ = w.Write([]byte(`{"sandboxID":"sb-1","source":"snapshot"}`))
+		case "/v2/sandboxes":
+			_, _ = w.Write([]byte(`[{"sandboxID":"sb-1","source":"snapshot"},{"sandboxID":"sb-2","source":"template"},{"sandboxID":"sb-3"}]`))
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	c, err := NewClient(&Config{Endpoint: server.URL})
+	require.NoError(t, err)
+	ctx := context.Background()
+	info, err := c.GetInfo(ctx, "sb-1")
+	require.NoError(t, err)
+	snapshot, template := SandboxCreationSourceSnapshot, SandboxCreationSourceTemplate
+	assert.Equal(t, &snapshot, info.Source)
+	page, err := c.List(ctx, nil)
+	require.NoError(t, err)
+	require.Len(t, page.Items, 3)
+	assert.Equal(t, &snapshot, page.Items[0].Source)
+	assert.Equal(t, &template, page.Items[1].Source)
+	assert.Nil(t, page.Items[2].Source)
+}
+
+func TestEnvironmentVariableInjection(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/sandboxes/sb-1/injections":
+			_, _ = w.Write([]byte(`{"injections":[{"type":"environment_variable","secret_name":"DEMO_TOKEN","allowed_hosts":["example.com"],"injection_location":{"header":false,"body":true}}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/sandboxes",
+			r.Method == http.MethodPut && r.URL.Path == "/sandboxes/sb-1/injections":
+			var body struct {
+				Injections []json.RawMessage `json:"injections"`
+			}
+			if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&body)) || !assert.Len(t, body.Injections, 1) {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if r.Method == http.MethodPost {
+				assert.JSONEq(t, `{"type":"environment_variable","secret_name":"DEMO_TOKEN","secret_value":"demo-original","allowed_hosts":["example.com"]}`, string(body.Injections[0]))
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"sandboxID":"sb-1","templateID":"tmpl","clientID":"c","envdAccessToken":"token","envdVersion":"1"}`))
+				return
+			}
+			assert.JSONEq(t, `{"type":"environment_variable","secret_name":"DEMO_TOKEN","secret_value":"demo-rotated","allowed_hosts":["example.com"],"injection_location":{"header":false,"body":true}}`, string(body.Injections[0]))
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	c, err := NewClient(&Config{Endpoint: server.URL})
+	require.NoError(t, err)
+	ctx := context.Background()
+	injection := &VariableInjection{SecretName: "DEMO_TOKEN", SecretValue: "demo-original", AllowedHosts: []string{"example.com"}}
+	specs := []SandboxInjectionSpec{{EnvironmentVariable: injection}}
+	sb, err := c.Create(ctx, CreateParams{TemplateID: "tmpl", Injections: &specs})
+	require.NoError(t, err)
+
+	header, body := false, true
+	location := &VariableInjectionLocation{Header: &header, Body: &body}
+	injection.SecretValue = "demo-rotated"
+	injection.InjectionLocation = location
+	require.NoError(t, sb.UpdateInjections(ctx, specs))
+	got, err := sb.GetInjections(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []MaskedSandboxInjection{{EnvironmentVariable: &MaskedVariableInjection{
+		SecretName: "DEMO_TOKEN", AllowedHosts: []string{"example.com"}, InjectionLocation: location,
+	}}}, got)
+
+	specs[0].HTTP = &HTTPInjection{BaseURL: "https://example.com"}
+	require.ErrorContains(t, sb.UpdateInjections(ctx, specs), "exactly one injection type")
 }
 
 func TestSemanticAPIErrorWithNumericCode(t *testing.T) {
@@ -82,15 +180,23 @@ func TestUpdatedControlPlaneRequests(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case "/v2/sandboxes/sb-1/connect":
-			assert.Empty(t, body)
+			assert.Equal(t, map[string]any{"cpuCount": float64(2), "memory": false}, body)
+			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"sandboxID":"sb-1","templateID":"tmpl","clientID":"c","envdAccessToken":"token","envdVersion":"1"}`))
 		case "/sandboxes/sb-1/pause":
 			assert.Equal(t, false, body["memory"])
-			w.WriteHeader(204)
+			assert.Equal(t, true, body["requireHealthyGuest"])
+			w.WriteHeader(http.StatusNotImplemented)
+			_, _ = w.Write([]byte(`{"message":"strict guest health checks are unsupported"}`))
+		case "/templates":
+			_, _ = w.Write([]byte(`[{"templateID":"tmpl","maxCpuCount":8},{"templateID":"old"}]`))
+		case "/templates/tmpl":
+			_, _ = w.Write([]byte(`{"templateID":"tmpl","builds":[{"buildID":"00000000-0000-0000-0000-000000000001","maxCpuCount":8}]}`))
 		case "/templates/tmpl/tags":
 			_, _ = w.Write([]byte(`[{"tag":"v1","buildID":"00000000-0000-0000-0000-000000000001","createdAt":"2026-11-02T00:00:00Z"}]`))
 		case "/v3/templates":
 			assert.Equal(t, float64(0), body["minFreeDiskMb"])
+			assert.Equal(t, float64(8), body["maxCpuCount"])
 			assert.NotContains(t, body, "diskSizeMB")
 			w.WriteHeader(202)
 			_, _ = w.Write([]byte(`{"templateID":"tmpl","buildID":"00000000-0000-0000-0000-000000000001"}`))
@@ -102,17 +208,56 @@ func TestUpdatedControlPlaneRequests(t *testing.T) {
 	defer server.Close()
 	c, err := NewClient(&Config{Endpoint: server.URL})
 	require.NoError(t, err)
-	sb, err := c.Connect(context.Background(), "sb-1", ConnectParams{})
+	cpuCount, maxCPUCount := int32(2), int32(8)
+	memory, strict := false, true
+	sb, err := c.Connect(context.Background(), "sb-1", ConnectParams{CPUCount: &cpuCount, Memory: &memory})
 	require.NoError(t, err)
-	memory := false
-	require.NoError(t, sb.PauseWithParams(context.Background(), PauseParams{Memory: &memory}))
+	err = sb.PauseWithParams(context.Background(), PauseParams{Memory: &memory, RequireHealthyGuest: &strict})
+	var apiErr *APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, http.StatusNotImplemented, apiErr.StatusCode)
+	templates, err := c.ListTemplates(context.Background(), nil)
+	require.NoError(t, err)
+	require.Len(t, templates, 2)
+	assert.Equal(t, &maxCPUCount, templates[0].MaxCPUCount)
+	assert.Nil(t, templates[1].MaxCPUCount)
+	template, err := c.GetTemplate(context.Background(), "tmpl", nil)
+	require.NoError(t, err)
+	require.Len(t, template.Builds, 1)
+	assert.Equal(t, &maxCPUCount, template.Builds[0].MaxCPUCount)
 	tags, err := c.ListTemplateTags(context.Background(), "tmpl")
 	require.NoError(t, err)
 	require.Len(t, tags, 1)
 	assert.Equal(t, "v1", tags[0].Tag)
 	zero := int32(0)
-	_, err = c.CreateTemplate(context.Background(), CreateTemplateParams{MinFreeDiskMB: &zero})
+	_, err = c.CreateTemplate(context.Background(), CreateTemplateParams{MinFreeDiskMB: &zero, MaxCPUCount: &maxCPUCount})
 	require.NoError(t, err)
+}
+
+func TestConnectDoesNotHideUnconfirmedColdBoot(t *testing.T) {
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		if calls == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error_code":"sandbox_filesystem_boot_unconfirmed","message":"cold boot could not be confirmed"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"sandboxID":"sb-1","envdAccessToken":"token"}`))
+	}))
+	defer server.Close()
+	retries := 1
+	c, err := NewClient(&Config{
+		Endpoint: server.URL, RetryMax: &retries, RetryBackoff: func(int) time.Duration { return 0 },
+	})
+	require.NoError(t, err)
+	memory := false
+	_, err = c.Connect(context.Background(), "sb-1", ConnectParams{Memory: &memory})
+	var apiErr *APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, "sandbox_filesystem_boot_unconfirmed", apiErr.Code)
+	assert.Equal(t, 1, calls)
 }
 
 func TestNewCreateAndInjectionFields(t *testing.T) {
@@ -225,15 +370,15 @@ func TestParseRetryAfter(t *testing.T) {
 	}
 }
 
-func TestSnapshotRetryAfterFromAPIError(t *testing.T) {
+func TestRetryAfterFromAPIError(t *testing.T) {
 	header := make(http.Header)
 	header.Set("Retry-After", "12")
 	err := newAPIError(&http.Response{StatusCode: http.StatusRequestTimeout, Header: header}, nil)
-	delay, ok := snapshotRetryAfter(err)
+	delay, ok := apiRetryAfter(err)
 	assert.True(t, ok)
 	assert.Equal(t, 12*time.Second, delay)
 
-	_, ok = snapshotRetryAfter(errors.New("connection reset"))
+	_, ok = apiRetryAfter(errors.New("connection reset"))
 	assert.False(t, ok)
 }
 

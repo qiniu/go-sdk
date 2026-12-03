@@ -34,6 +34,7 @@
 // Client 提供沙箱的创建、连接、查询和生命周期管理:
 //
 //   - [Client.Create] / [Client.CreateAndWait]: 创建沙箱（后者会轮询等待就绪）
+//   - [Client.CreateV2]: 创建启用 Envd 认证的沙箱，默认存活 300 秒。可调用 [Sandbox.WaitForReady] 等待就绪。
 //   - [Client.Connect]: 连接到已有沙箱，若已暂停则恢复；连接会延长但不会缩短沙箱 TTL
 //   - [Client.List]: 列出一页沙箱并返回下一页游标，支持按状态和元数据过滤
 //   - [Client.GetInfo] / [Client.GetInjections] / [Client.GetResources]: 查询沙箱状态和配置
@@ -78,7 +79,8 @@
 // # 持久快照与恢复
 //
 // [Client.CreateSnapshot] / [Sandbox.CreateSnapshot] 创建可复用的持久快照，
-// [Client.ListSnapshots] 返回当前页与 NextToken。每次新捕获（包括同名快照的新版本）都必须使用新
+// [Client.ListSnapshots] 返回快照详情、当前页与 NextToken。[Client.GetInfo] 和 [Client.List]
+// 的结果可通过 Source 字段区分沙箱来自普通模板还是快照。每次新捕获（包括同名快照的新版本）都必须使用新
 // CreateSnapshotParams.IdempotencyKey；同一次捕获遇到网络中断或等待超时时，用原键和原请求体重试。
 // 服务端在捕获完成后保留幂等记录 35 分钟，过期后重用该键可能发起新的捕获。取消客户端等待不会取消已接受的捕获。
 // 结果不确定时，用 ListSnapshots 按来源沙箱或名称核对；核对前不要换键发起新捕获。
@@ -86,7 +88,13 @@
 // [Client.PauseWithParams] / [Sandbox.PauseWithParams] 支持 Memory=false，
 // 此时仅保存文件系统，恢复会冷启动，进程和内存状态丢失，不能通过流量自动恢复。
 // [Client.Connect] 使用 v2 连接接口，ConnectParams.Timeout=0 表示使用服务端默认 300 秒；连接只延长、不缩短 TTL。
+// 通过 ConnectParams.Memory=false 可请求从磁盘冷启动暂停的沙箱。恢复含内存的快照时，
+// 这样会丢弃内存中尚未刷盘的写入。已运行的沙箱不会因此重启。
 // CreateParams.AutoResume 控制流量自动恢复；AutoPauseMemory=false 时不能启用该能力。
+//
+// [CreateTemplateParams.MaxCPUCount] 为 Firecracker 模板预留最大 vCPU 核数。
+// 开通 CPU 选择权限后，使用 [CreateParams.CPUCount] 指定创建时的核数，或使用 [ConnectParams.CPUCount]
+// 指定暂停后恢复时的核数。显式指定的核数受模板上限和团队上限约束。
 //
 // 模板创建参数 MinFreeDiskMB 表示构建后的最小剩余空间，省略时使用团队默认值，
 // 显式设为 0 时不为剩余空间扩容，已有文件系统不会缩小。

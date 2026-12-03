@@ -96,6 +96,10 @@ type CreateTemplateParams struct {
 	// CPUCount 沙箱 CPU 核数。
 	CPUCount *int32
 
+	// MaxCPUCount 是 Firecracker 模板预留的最大 vCPU 核数，需要账号开通 CPU 调整权限。
+	// 值至少等于 CPUCount，不超过团队上限和 32，且为 1 或偶数。
+	MaxCPUCount *int32
+
 	// MinDiskMB 构建后最小总磁盘大小（MiB），省略或设为 0 表示不设置最小值。
 	// 与 MinFreeDiskMB 同时设置时满足两者要求，已有磁盘不会缩小。
 	MinDiskMB *int32
@@ -120,6 +124,7 @@ func (p *CreateTemplateParams) toAPI() apis.CreateTemplateV3JSONRequestBody {
 	return apis.CreateTemplateV3JSONRequestBody{
 		Alias:         p.Alias,
 		CPUCount:      p.CPUCount,
+		MaxCPUCount:   p.MaxCPUCount,
 		MinDiskMb:     p.MinDiskMB,
 		MinFreeDiskMb: p.MinFreeDiskMB,
 		MemoryMB:      p.MemoryMB,
@@ -376,6 +381,8 @@ type Template struct {
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
 	LastSpawnedAt *time.Time
+	// MaxCPUCount 是此模板预留的最大 vCPU 核数。服务端省略时为 nil。
+	MaxCPUCount *int32
 }
 
 // TemplateBuild 模板构建记录。
@@ -389,6 +396,8 @@ type TemplateBuild struct {
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
 	FinishedAt  *time.Time
+	// MaxCPUCount 是此构建预留的最大 vCPU 核数。服务端省略时为 nil。
+	MaxCPUCount *int32
 }
 
 // TemplateWithBuilds 模板及其构建记录。
@@ -473,6 +482,7 @@ func templateFromAPI(a apis.Template) Template {
 		BuildStatus:   TemplateBuildStatus(a.BuildStatus),
 		BuildCount:    a.BuildCount,
 		CPUCount:      a.CPUCount,
+		MaxCPUCount:   a.MaxCPUCount,
 		MemoryMB:      a.MemoryMB,
 		DiskSizeMB:    a.DiskSizeMB,
 		EnvdVersion:   a.EnvdVersion,
@@ -500,6 +510,7 @@ func templateBuildFromAPI(a apis.TemplateBuild) TemplateBuild {
 		BuildID:     a.BuildID.String(),
 		Status:      TemplateBuildStatus(a.Status),
 		CPUCount:    a.CPUCount,
+		MaxCPUCount: a.MaxCPUCount,
 		MemoryMB:    a.MemoryMB,
 		DiskSizeMB:  a.DiskSizeMB,
 		EnvdVersion: a.EnvdVersion,

@@ -42,6 +42,9 @@ type CreateParams struct {
 	// TemplateID 模板 ID（必填）。
 	TemplateID string
 
+	// CPUCount 显式指定在线 vCPU 核数。nil 使用服务端默认值，显式设置需要账号开通 CPU 选择权限。
+	CPUCount *int32
+
 	// Timeout 沙箱超时时间（秒），可选。
 	Timeout *int32
 
@@ -57,7 +60,7 @@ type CreateParams struct {
 	// AllowInternetAccess 允许沙箱访问互联网，可选。
 	AllowInternetAccess *bool
 
-	// Secure 安全通信模式，可选。
+	// Secure 控制 Create 的安全通信模式。CreateV2 始终使用 Envd 认证，不能设为 false。
 	Secure *bool
 
 	// EnvVars 环境变量，可选。
@@ -65,6 +68,9 @@ type CreateParams struct {
 
 	// Metadata 自定义元数据，可选。
 	Metadata *Metadata
+
+	// MCP 沙箱使用的 MCP 服务配置，可选。
+	MCP *map[string]any
 
 	// Network 网络配置，可选。
 	Network *NetworkConfig
@@ -105,12 +111,22 @@ type AutoResumeConfig struct {
 type PauseParams struct {
 	// Memory 是否保存内存，默认 true。false 时仅保存文件系统，恢复会丢失进程和内存状态，且不能通过流量自动恢复。
 	Memory *bool
+
+	// RequireHealthyGuest 要求暂停前检查沙箱内系统的健康状态。当前服务端返回 501，且不会暂停沙箱。
+	RequireHealthyGuest *bool
 }
 
 // ConnectParams 连接沙箱的请求参数。
 type ConnectParams struct {
 	// Timeout 超时时间（秒）；0 表示使用服务端默认值 300 秒。
 	Timeout int32
+
+	// CPUCount 指定恢复后的在线 vCPU 核数，需要账号开通 CPU 选择权限。正在运行的沙箱只接受当前核数。
+	CPUCount *int32
+
+	// Memory 为 false 时从磁盘冷启动暂停的沙箱，并丢弃内存及未刷盘的写入。nil 使用服务端默认的恢复方式。
+	// 连接正在运行的沙箱时不会重启。
+	Memory *bool
 }
 
 // RefreshParams 延长沙箱存活时间的请求参数。
@@ -213,7 +229,20 @@ type SandboxInfo struct {
 	StartedAt   time.Time
 	EndAt       time.Time
 	Metadata    *Metadata
+	// Source 表示创建沙箱所用的模板类型。服务端无法确定时为 nil。
+	Source *SandboxCreationSource
 }
+
+// SandboxCreationSource 表示创建沙箱所用的基础模板类型。
+// 在普通模板下追加的快照构建仍归为 template。暂停和恢复不会改变来源。
+type SandboxCreationSource string
+
+const (
+	// SandboxCreationSourceTemplate 表示来源是普通模板。
+	SandboxCreationSourceTemplate SandboxCreationSource = "template"
+	// SandboxCreationSourceSnapshot 表示来源是持久快照模板。
+	SandboxCreationSourceSnapshot SandboxCreationSource = "snapshot"
+)
 
 // ListedSandbox 沙箱列表中的条目。
 type ListedSandbox struct {
@@ -229,6 +258,8 @@ type ListedSandbox struct {
 	StartedAt   time.Time
 	EndAt       time.Time
 	Metadata    *Metadata
+	// Source 表示创建沙箱所用的模板类型。服务端无法确定时为 nil。
+	Source *SandboxCreationSource
 }
 
 // SandboxMetric 沙箱资源指标。
@@ -289,6 +320,7 @@ func sandboxInfoFromAPI(d *apis.SandboxDetail) *SandboxInfo {
 		EnvdVersion: d.EnvdVersion,
 		StartedAt:   d.StartedAt,
 		EndAt:       d.EndAt,
+		Source:      (*SandboxCreationSource)(d.Source),
 	}
 	if d.Metadata != nil {
 		m := Metadata(*d.Metadata)
@@ -310,6 +342,7 @@ func listedSandboxFromAPI(a apis.ListedSandbox) ListedSandbox {
 		EnvdVersion: a.EnvdVersion,
 		StartedAt:   a.StartedAt,
 		EndAt:       a.EndAt,
+		Source:      (*SandboxCreationSource)(a.Source),
 	}
 	if a.Metadata != nil {
 		m := Metadata(*a.Metadata)
@@ -393,11 +426,16 @@ func sandboxesWithMetricsFromAPI(a *apis.SandboxesWithMetrics) *SandboxesWithMet
 func (p *CreateParams) toAPI() (apis.CreateSandboxJSONRequestBody, error) {
 	body := apis.CreateSandboxJSONRequestBody{
 		TemplateID:          p.TemplateID,
+		CPUCount:            p.CPUCount,
 		Timeout:             p.Timeout,
 		AutoPause:           p.AutoPause,
 		AutoPauseMemory:     p.AutoPauseMemory,
 		AllowInternetAccess: p.AllowInternetAccess,
 		Secure:              p.Secure,
+	}
+	if p.MCP != nil {
+		mcp := apis.Mcp(*p.MCP)
+		body.Mcp = &mcp
 	}
 	if p.AutoResume != nil {
 		body.AutoResume = &apis.SandboxAutoResumeConfig{Enabled: p.AutoResume.Enabled}
@@ -443,8 +481,34 @@ func (p *CreateParams) toAPI() (apis.CreateSandboxJSONRequestBody, error) {
 	return body, nil
 }
 
+func createV2Body(body apis.CreateSandboxJSONRequestBody) apis.CreateSandboxV2JSONRequestBody {
+	result := apis.CreateSandboxV2JSONRequestBody{
+		AllowInternetAccess: body.AllowInternetAccess,
+		AutoPause:           body.AutoPause,
+		AutoPauseMemory:     body.AutoPauseMemory,
+		AutoResume:          body.AutoResume,
+		CPUCount:            body.CPUCount,
+		EnvVars:             body.EnvVars,
+		Injections:          body.Injections,
+		Mcp:                 body.Mcp,
+		Metadata:            body.Metadata,
+		Resources:           body.Resources,
+		TemplateID:          body.TemplateID,
+		Timeout:             body.Timeout,
+	}
+	if network := body.Network; network != nil {
+		result.Network = &apis.SandboxCreateNetworkV2{
+			AllowPublicTraffic: network.AllowPublicTraffic,
+			AllowOut:           network.AllowOut,
+			DenyOut:            network.DenyOut,
+			MaskRequestHost:    network.MaskRequestHost,
+		}
+	}
+	return result
+}
+
 func (p *ConnectParams) toAPI() apis.ConnectSandboxV2JSONRequestBody {
-	body := apis.ConnectSandboxV2JSONRequestBody{}
+	body := apis.ConnectSandboxV2JSONRequestBody{CPUCount: p.CPUCount, Memory: p.Memory}
 	if p.Timeout != 0 {
 		body.Timeout = &p.Timeout
 	}

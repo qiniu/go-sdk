@@ -105,6 +105,12 @@ const (
 	Qiniu QiniuInjectionType = "qiniu"
 )
 
+// Defines values for SandboxCreationSource.
+const (
+	SandboxCreationSourceSnapshot SandboxCreationSource = "snapshot"
+	SandboxCreationSourceTemplate SandboxCreationSource = "template"
+)
+
 // Defines values for SandboxState.
 const (
 	Paused  SandboxState = "paused"
@@ -117,6 +123,11 @@ const (
 	TemplateBuildStatusError    TemplateBuildStatus = "error"
 	TemplateBuildStatusReady    TemplateBuildStatus = "ready"
 	TemplateBuildStatusWaiting  TemplateBuildStatus = "waiting"
+)
+
+// Defines values for VariableInjectionType.
+const (
+	EnvironmentVariable VariableInjectionType = "environment_variable"
 )
 
 // AWSRegistry defines model for AWSRegistry.
@@ -209,12 +220,21 @@ type CPUCount = int32
 
 // ConnectSandbox defines model for ConnectSandbox.
 type ConnectSandbox struct {
+	// CPUCount Explicit CPU selection requires access enabled for the authenticated Qiniu account (403 otherwise). Online vCPU target when resuming a paused sandbox. Defaults to the snapshot CPU count, lowered to your team limit for resizable snapshots when necessary. An explicit target must fit maxCpuCount and your team limit. Fixed-size snapshots accept only their CPU count. A running sandbox accepts only its current CPU count; an explicit count conflicts with a start already in flight.
+	CPUCount *CPUCount `json:"cpuCount,omitempty"`
+
 	// Timeout Timeout in seconds from the current time after which the sandbox should expire
 	Timeout int32 `json:"timeout"`
 }
 
 // ConnectSandboxV2 defines model for ConnectSandboxV2.
 type ConnectSandboxV2 struct {
+	// CPUCount Explicit CPU selection requires access enabled for the authenticated Qiniu account (403 otherwise). Online vCPU target when resuming a paused sandbox. Defaults to the snapshot CPU count, lowered to your team limit for resizable snapshots when necessary. An explicit target must fit maxCpuCount and your team limit. Fixed-size snapshots accept only their CPU count. A running sandbox accepts only its current CPU count; an explicit count conflicts with a start already in flight.
+	CPUCount *CPUCount `json:"cpuCount,omitempty"`
+
+	// Memory When false, request a cold boot from disk. For a snapshot containing memory, this discards guest memory, including writes that were not flushed to disk before pausing. Use memory restore to recover those writes, or pause in filesystem-only mode to flush the guest filesystem before capturing it. A filesystem-only snapshot always cold-boots. If the node cannot confirm cold boot for a snapshot containing memory, the request returns 503. An already-running sandbox is connected without restarting it.
+	Memory *bool `json:"memory,omitempty"`
+
 	// Timeout Timeout in seconds from the current time after which the sandbox should expire
 	Timeout *int32 `json:"timeout,omitempty"`
 }
@@ -476,6 +496,9 @@ type ListedSandbox struct {
 	// SandboxID Identifier of the sandbox
 	SandboxID string `json:"sandboxID"`
 
+	// Source Type of the base template used to create the sandbox. A snapshot build added to an existing regular template is reported as template. The value stays the same after pausing or resuming. Omitted when the type is unknown or the lookup fails, including on timeout.
+	Source *SandboxCreationSource `json:"source,omitempty"`
+
 	// StartedAt Time when the sandbox was started
 	StartedAt time.Time `json:"startedAt"`
 
@@ -531,9 +554,12 @@ type NewSandbox struct {
 
 	// AutoResume Auto-resume configuration for paused sandboxes.
 	AutoResume *SandboxAutoResumeConfig `json:"autoResume,omitempty"`
-	EnvVars    *EnvVars                 `json:"envVars,omitempty"`
 
-	// Injections Injection rules to apply to outgoing HTTPS requests from the sandbox.
+	// CPUCount Explicit CPU selection requires access enabled for the authenticated Qiniu account (403 otherwise). Online vCPU target, at most the team's per-sandbox CPU limit and the template's maxCpuCount. Defaults to the template CPU count; a resizable template's default is lowered to the team limit when necessary. Fixed-size templates accept only their CPU count.
+	CPUCount *CPUCount `json:"cpuCount,omitempty"`
+	EnvVars  *EnvVars  `json:"envVars,omitempty"`
+
+	// Injections Injection rules and environment-variable injections for outgoing HTTPS requests.
 	// Each item is a discriminated union with a "type" field.
 	Injections *[]SandboxInjection `json:"injections,omitempty"`
 
@@ -548,6 +574,44 @@ type NewSandbox struct {
 
 	// Secure Secure all system communication with sandbox
 	Secure *bool `json:"secure,omitempty"`
+
+	// TemplateID Identifier of the required template
+	TemplateID string `json:"templateID"`
+
+	// Timeout Time to live for the sandbox in seconds.
+	Timeout *int32 `json:"timeout,omitempty"`
+}
+
+// NewSandboxV2 Create a sandbox with authenticated Envd access. The template must support Envd authentication.
+type NewSandboxV2 struct {
+	// AllowInternetAccess Allow sandbox to access the internet. When set to false, it behaves the same as specifying denyOut to 0.0.0.0/0 in the network config.
+	AllowInternetAccess *bool `json:"allow_internet_access,omitempty"`
+
+	// AutoPause Automatically pauses the sandbox after the timeout
+	AutoPause *bool `json:"autoPause,omitempty"`
+
+	// AutoPauseMemory Controls the snapshot kind taken when the sandbox auto-pauses on timeout (only relevant when autoPause is true). When false, the auto-pause drops the in-memory state and persists only the filesystem (a filesystem-only snapshot); resuming it cold-boots (reboots) the sandbox from disk. Such a snapshot cannot be auto-resumed by traffic and must be resumed explicitly, so it cannot be combined with autoResume. Defaults to true (full memory snapshot).
+	AutoPauseMemory *bool `json:"autoPauseMemory,omitempty"`
+
+	// AutoResume Auto-resume configuration for paused sandboxes.
+	AutoResume *SandboxAutoResumeConfig `json:"autoResume,omitempty"`
+
+	// CPUCount Explicit CPU selection requires access enabled for the authenticated Qiniu account (403 otherwise). Online vCPU target, at most the team's per-sandbox CPU limit and the template's maxCpuCount. Defaults to the template CPU count; a resizable template's default is lowered to the team limit when necessary. Fixed-size templates accept only their CPU count.
+	CPUCount *CPUCount `json:"cpuCount,omitempty"`
+	EnvVars  *EnvVars  `json:"envVars,omitempty"`
+
+	// Injections Injection rules and environment-variable injections for outgoing HTTPS requests.
+	// Each item is a discriminated union with a "type" field.
+	Injections *[]SandboxInjection `json:"injections,omitempty"`
+
+	// Mcp MCP configuration for the sandbox
+	Mcp      *Mcp                    `json:"mcp"`
+	Metadata *SandboxMetadata        `json:"metadata,omitempty"`
+	Network  *SandboxCreateNetworkV2 `json:"network,omitempty"`
+
+	// Resources Resources to materialize for the sandbox before it starts.
+	// Each item is a discriminated union with a "type" field.
+	Resources *[]SandboxResource `json:"resources,omitempty"`
 
 	// TemplateID Identifier of the required template
 	TemplateID string `json:"templateID"`
@@ -614,6 +678,9 @@ type ResumedSandbox struct {
 	// Deprecated:
 	AutoPause *bool `json:"autoPause,omitempty"`
 
+	// CPUCount Explicit CPU selection requires access enabled for the authenticated Qiniu account (403 otherwise). Online vCPU target when resuming a paused sandbox. Defaults to the snapshot CPU count, lowered to your team limit for resizable snapshots when necessary. An explicit target must fit maxCpuCount and your team limit. Fixed-size snapshots accept only their CPU count. An explicit count conflicts with a start already in flight.
+	CPUCount *CPUCount `json:"cpuCount,omitempty"`
+
 	// Timeout Time to live for the sandbox in seconds.
 	Timeout *int32 `json:"timeout,omitempty"`
 }
@@ -655,6 +722,24 @@ type SandboxAutoResumeConfig struct {
 // SandboxAutoResumeEnabled Auto-resume enabled flag for paused sandboxes. Default false.
 type SandboxAutoResumeEnabled = bool
 
+// SandboxCreateNetworkV2 defines model for SandboxCreateNetworkV2.
+type SandboxCreateNetworkV2 struct {
+	// AllowOut List of allowed CIDR blocks or IP addresses for egress traffic. Allowed addresses always take precedence over blocked addresses.
+	AllowOut *[]string `json:"allowOut,omitempty"`
+
+	// AllowPublicTraffic Specify if the sandbox URLs should be accessible only with authentication.
+	AllowPublicTraffic *bool `json:"allowPublicTraffic"`
+
+	// DenyOut List of denied CIDR blocks or IP addresses for egress traffic
+	DenyOut *[]string `json:"denyOut,omitempty"`
+
+	// MaskRequestHost Specify host mask which will be used for all sandbox requests
+	MaskRequestHost *string `json:"maskRequestHost,omitempty"`
+}
+
+// SandboxCreationSource Type of the base template used to create the sandbox. A snapshot build added to an existing regular template is reported as template. The value stays the same after pausing or resuming. Omitted when the type is unknown or the lookup fails, including on timeout.
+type SandboxCreationSource string
+
 // SandboxDetail defines model for SandboxDetail.
 type SandboxDetail struct {
 	// Alias Alias of the template
@@ -688,6 +773,9 @@ type SandboxDetail struct {
 
 	// SandboxID Identifier of the sandbox
 	SandboxID string `json:"sandboxID"`
+
+	// Source Type of the base template used to create the sandbox. A snapshot build added to an existing regular template is reported as template. The value stays the same after pausing or resuming. Omitted when the type is unknown or the lookup fails, including on timeout.
+	Source *SandboxCreationSource `json:"source,omitempty"`
 
 	// StartedAt Time when the sandbox was started
 	StartedAt time.Time `json:"startedAt"`
@@ -786,6 +874,9 @@ type SandboxNetworkConfig struct {
 type SandboxPauseRequest struct {
 	// Memory Include memory in the pause snapshot. When false, persist only the filesystem; resuming the sandbox cold-boots from disk and loses in-memory state, including running processes. Filesystem-only snapshots cannot be auto-resumed by traffic, even when autoResume is enabled; explicitly call connect or resume to restart the sandbox. Defaults to true.
 	Memory *bool `json:"memory,omitempty"`
+
+	// RequireHealthyGuest When true, require guest health before pausing. Strict guest health checks are currently unsupported and return 501 without pausing the sandbox.
+	RequireHealthyGuest *bool `json:"requireHealthyGuest,omitempty"`
 }
 
 // SandboxResource defines model for SandboxResource.
@@ -812,8 +903,29 @@ type SandboxesWithMetrics struct {
 
 // SnapshotInfo defines model for SnapshotInfo.
 type SnapshotInfo struct {
+	// BuildID Identifier of the ready build selected for this snapshot.
+	BuildID *openapi_types.UUID `json:"buildID,omitempty"`
+
+	// CapturedAt When capture completed for the ready build selected for this snapshot.
+	CapturedAt *time.Time `json:"capturedAt,omitempty"`
+
+	// CPUCount CPU cores for the sandbox
+	CPUCount *CPUCount `json:"cpuCount,omitempty"`
+
+	// CreatedAt When the snapshot template was first created.
+	CreatedAt *time.Time `json:"createdAt,omitempty"`
+
+	// DiskSizeMB Disk size for the sandbox in MiB
+	DiskSizeMB *DiskSizeMB `json:"diskSizeMB,omitempty"`
+
+	// MemoryMB Memory for the sandbox in MiB
+	MemoryMB *MemoryMB `json:"memoryMB,omitempty"`
+
 	// Names Names associated with the snapshot template, including its namespace when present.
 	Names []string `json:"names"`
+
+	// ObjectStorageBytes Recorded size in bytes of the incremental snapshot artifacts for the selected build. Omitted when the size has not been recorded.
+	ObjectStorageBytes *int64 `json:"objectStorageBytes,omitempty"`
 
 	// SnapshotID Identifier of the snapshot template that can be used to create new sandboxes
 	SnapshotID string `json:"snapshotID"`
@@ -858,6 +970,9 @@ type Template struct {
 
 	// LastSpawnedAt Time when the template was last used
 	LastSpawnedAt *time.Time `json:"lastSpawnedAt"`
+
+	// MaxCPUCount Maximum vCPU capacity reserved in the template VM.
+	MaxCPUCount *CPUCount `json:"maxCpuCount,omitempty"`
 
 	// MemoryMB Memory for the sandbox in MiB
 	MemoryMB MemoryMB `json:"memoryMB"`
@@ -906,6 +1021,9 @@ type TemplateBuild struct {
 
 	// FinishedAt Time when the build was finished
 	FinishedAt *time.Time `json:"finishedAt,omitempty"`
+
+	// MaxCPUCount Maximum vCPU capacity reserved in the template VM.
+	MaxCPUCount *CPUCount `json:"maxCpuCount,omitempty"`
 
 	// MemoryMB Memory for the sandbox in MiB
 	MemoryMB MemoryMB `json:"memoryMB"`
@@ -1002,6 +1120,9 @@ type TemplateBuildRequestV3 struct {
 
 	// CPUCount CPU cores for the sandbox
 	CPUCount *CPUCount `json:"cpuCount,omitempty"`
+
+	// MaxCPUCount Maximum vCPU capacity reserved in the template VM. Requires CPU resizing access enabled for the authenticated Qiniu account (403 otherwise). Must be at least cpuCount, at most 32 and the team CPU limit, and either 1 or an even number. Supported for Firecracker templates.
+	MaxCPUCount *CPUCount `json:"maxCpuCount,omitempty"`
 
 	// MemoryMB Memory for the sandbox in MiB
 	MemoryMB *MemoryMB `json:"memoryMB,omitempty"`
@@ -1188,6 +1309,36 @@ type UpdateInjectionRule struct {
 	Name *string `json:"name,omitempty"`
 }
 
+// VariableInjection Sandbox-scoped environment-variable injection. The sandbox receives an opaque placeholder in the named environment variable, and the outbound HTTPS proxy substitutes the real value only for allowed hosts and locations.
+type VariableInjection struct {
+	// AllowedHosts From 1 to 64 exact trusted domain names allowed to receive this secret value. Each domain must contain at least two labels of 1 to 63 ASCII letters, digits, or hyphens, with no leading or trailing hyphen, and be at most 253 characters overall. IP addresses, ports, URL schemes, trailing dots, and wildcards are not supported.
+	AllowedHosts []string `json:"allowed_hosts"`
+
+	// InjectionLocation Locations where environment-variable injection placeholders may be replaced. Within an explicit object, omitted flags default to false and at least one flag must be true. Omitting the entire injection_location field in an input enables header replacement only.
+	InjectionLocation *VariableInjectionLocation `json:"injection_location,omitempty"`
+
+	// SecretName Environment variable name and stable injection identifier within the sandbox, up to 256 ASCII characters. Must be unique among environment-variable injections and must not conflict with an existing sandbox environment variable at creation.
+	SecretName string `json:"secret_name"`
+
+	// SecretValue Secret containing 1 to 4096 bytes when encoded as UTF-8, stored encrypted outside the sandbox and substituted by the outbound proxy.
+	SecretValue *string `json:"secret_value,omitempty"`
+
+	// Type Injection type identifier
+	Type VariableInjectionType `json:"type"`
+}
+
+// VariableInjectionType Injection type identifier
+type VariableInjectionType string
+
+// VariableInjectionLocation Locations where environment-variable injection placeholders may be replaced. Within an explicit object, omitted flags default to false and at least one flag must be true. Omitting the entire injection_location field in an input enables header replacement only.
+type VariableInjectionLocation struct {
+	// Body Replace placeholders in the request body. Requests requiring body scanning have a 1 MiB body limit and must use an uncompressed body.
+	Body *bool `json:"body,omitempty"`
+
+	// Header Replace placeholders in HTTP header values.
+	Header *bool `json:"header,omitempty"`
+}
+
 // BuildID defines model for buildID.
 type BuildID = string
 
@@ -1250,7 +1401,7 @@ type UpdateSandboxGithubTokenJSONBody struct {
 
 // UpdateSandboxInjectionsJSONBody defines parameters for UpdateSandboxInjections.
 type UpdateSandboxInjectionsJSONBody struct {
-	// Injections New injection rules. Fully replaces the existing configuration.
+	// Injections New injection configuration. Fully replaces the existing user-owned configuration.
 	Injections []SandboxInjection `json:"injections"`
 }
 
@@ -1359,6 +1510,12 @@ type ListSandboxesV2Params struct {
 	Limit *PaginationLimit `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
+// CreateSandboxV2Params defines parameters for CreateSandboxV2.
+type CreateSandboxV2Params struct {
+	// IdempotencyKey Identifies one logical sandbox creation within the authenticated team. When idempotency is enabled, matching retries replay the saved response during the configured retention window. A response with Should-Retry: true tells the client to retry with the same key and request.
+	IdempotencyKey *string `json:"Idempotency-Key,omitempty"`
+}
+
 // PostInjectionRulesJSONRequestBody defines body for PostInjectionRules for application/json ContentType.
 type PostInjectionRulesJSONRequestBody = NewInjectionRule
 
@@ -1409,6 +1566,9 @@ type UpdateTemplateJSONRequestBody = TemplateUpdateRequest
 
 // RebuildTemplateJSONRequestBody defines body for RebuildTemplate for application/json ContentType.
 type RebuildTemplateJSONRequestBody = TemplateBuildRequest
+
+// CreateSandboxV2JSONRequestBody defines body for CreateSandboxV2 for application/json ContentType.
+type CreateSandboxV2JSONRequestBody = NewSandboxV2
 
 // ConnectSandboxV2JSONRequestBody defines body for ConnectSandboxV2 for application/json ContentType.
 type ConnectSandboxV2JSONRequestBody = ConnectSandboxV2
@@ -1806,6 +1966,34 @@ func (t *SandboxInjection) MergeHTTPInjection(v HTTPInjection) error {
 	return err
 }
 
+// AsVariableInjection returns the union data inside the SandboxInjection as a VariableInjection
+func (t SandboxInjection) AsVariableInjection() (VariableInjection, error) {
+	var body VariableInjection
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromVariableInjection overwrites any union data inside the SandboxInjection as the provided VariableInjection
+func (t *SandboxInjection) FromVariableInjection(v VariableInjection) error {
+	v.Type = "environment_variable"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeVariableInjection performs a merge with any union data inside the SandboxInjection, using the provided VariableInjection
+func (t *SandboxInjection) MergeVariableInjection(v VariableInjection) error {
+	v.Type = "environment_variable"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsOpenaiInjection returns the union data inside the SandboxInjection as a OpenaiInjection
 func (t SandboxInjection) AsOpenaiInjection() (OpenaiInjection, error) {
 	var body OpenaiInjection
@@ -1962,6 +2150,8 @@ func (t SandboxInjection) ValueByDiscriminator() (interface{}, error) {
 	switch discriminator {
 	case "anthropic":
 		return t.AsAnthropicInjection()
+	case "environment_variable":
+		return t.AsVariableInjection()
 	case "gemini":
 		return t.AsGeminiInjection()
 	case "github":
@@ -2304,6 +2494,11 @@ type ClientInterface interface {
 
 	// ListSandboxesV2 request
 	ListSandboxesV2(ctx context.Context, params *ListSandboxesV2Params, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// CreateSandboxV2WithBody request with any body
+	CreateSandboxV2WithBody(ctx context.Context, params *CreateSandboxV2Params, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	CreateSandboxV2(ctx context.Context, params *CreateSandboxV2Params, body CreateSandboxV2JSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// ConnectSandboxV2WithBody request with any body
 	ConnectSandboxV2WithBody(ctx context.Context, sandboxID SandboxID, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
@@ -3000,6 +3195,30 @@ func (c *Client) ListTemplateTags(ctx context.Context, templateID TemplateID, re
 
 func (c *Client) ListSandboxesV2(ctx context.Context, params *ListSandboxesV2Params, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewListSandboxesV2Request(c.Server, params)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) CreateSandboxV2WithBody(ctx context.Context, params *CreateSandboxV2Params, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewCreateSandboxV2RequestWithBody(c.Server, params, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) CreateSandboxV2(ctx context.Context, params *CreateSandboxV2Params, body CreateSandboxV2JSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewCreateSandboxV2Request(c.Server, params, body)
 	if err != nil {
 		return nil, err
 	}
@@ -5138,6 +5357,61 @@ func NewListSandboxesV2Request(server string, params *ListSandboxesV2Params) (*h
 	return req, nil
 }
 
+// NewCreateSandboxV2Request calls the generic CreateSandboxV2 builder with application/json body
+func NewCreateSandboxV2Request(server string, params *CreateSandboxV2Params, body CreateSandboxV2JSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewCreateSandboxV2RequestWithBody(server, params, "application/json", bodyReader)
+}
+
+// NewCreateSandboxV2RequestWithBody generates requests for CreateSandboxV2 with any type of body
+func NewCreateSandboxV2RequestWithBody(server string, params *CreateSandboxV2Params, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/v2/sandboxes")
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest("POST", queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	if params != nil {
+
+		if params.IdempotencyKey != nil {
+			var headerParam0 string
+
+			headerParam0, err = runtime.StyleParamWithLocation("simple", false, "Idempotency-Key", runtime.ParamLocationHeader, *params.IdempotencyKey)
+			if err != nil {
+				return nil, err
+			}
+
+			req.Header.Set("Idempotency-Key", headerParam0)
+		}
+
+	}
+
+	return req, nil
+}
+
 // NewConnectSandboxV2Request calls the generic ConnectSandboxV2 builder with application/json body
 func NewConnectSandboxV2Request(server string, sandboxID SandboxID, body ConnectSandboxV2JSONRequestBody) (*http.Request, error) {
 	var bodyReader io.Reader
@@ -5516,6 +5790,11 @@ type ClientWithResponsesInterface interface {
 	// ListSandboxesV2WithResponse request
 	ListSandboxesV2WithResponse(ctx context.Context, params *ListSandboxesV2Params, reqEditors ...RequestEditorFn) (*ListSandboxesV2Response, error)
 
+	// CreateSandboxV2WithBodyWithResponse request with any body
+	CreateSandboxV2WithBodyWithResponse(ctx context.Context, params *CreateSandboxV2Params, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*CreateSandboxV2Response, error)
+
+	CreateSandboxV2WithResponse(ctx context.Context, params *CreateSandboxV2Params, body CreateSandboxV2JSONRequestBody, reqEditors ...RequestEditorFn) (*CreateSandboxV2Response, error)
+
 	// ConnectSandboxV2WithBodyWithResponse request with any body
 	ConnectSandboxV2WithBodyWithResponse(ctx context.Context, sandboxID SandboxID, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ConnectSandboxV2Response, error)
 
@@ -5718,6 +5997,7 @@ type CreateSandboxResponse struct {
 	JSON201      *Sandbox
 	JSON400      *N400
 	JSON401      *N401
+	JSON403      *N403
 	JSON408      *Error
 	JSON409      *Error
 	JSON500      *N500
@@ -5820,6 +6100,7 @@ type ConnectSandboxResponse struct {
 	JSON201      *Sandbox
 	JSON400      *N400
 	JSON401      *N401
+	JSON403      *N403
 	JSON404      *N404
 	JSON500      *N500
 }
@@ -5898,6 +6179,7 @@ type UpdateSandboxInjectionsResponse struct {
 	JSON400      *N400
 	JSON401      *N401
 	JSON404      *N404
+	JSON409      *Error
 	JSON500      *N500
 }
 
@@ -5976,6 +6258,7 @@ type PauseSandboxResponse struct {
 	JSON404      *N404
 	JSON409      *N409
 	JSON500      *N500
+	JSON501      *Error
 }
 
 // Status returns HTTPResponse.Status
@@ -6073,7 +6356,9 @@ type ResumeSandboxResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
 	JSON201      *Sandbox
+	JSON400      *N400
 	JSON401      *N401
+	JSON403      *N403
 	JSON404      *N404
 	JSON409      *N409
 	JSON500      *N500
@@ -6547,6 +6832,38 @@ func (r ListSandboxesV2Response) StatusCode() int {
 	return 0
 }
 
+type CreateSandboxV2Response struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	JSON201      *Sandbox
+	JSON400      *N400
+	JSON401      *N401
+	JSON403      *N403
+	JSON404      *Error
+	JSON408      *Error
+	JSON409      *Error
+	JSON422      *Error
+	JSON429      *Error
+	JSON500      *N500
+	JSON503      *Error
+}
+
+// Status returns HTTPResponse.Status
+func (r CreateSandboxV2Response) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r CreateSandboxV2Response) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
 type ConnectSandboxV2Response struct {
 	Body         []byte
 	HTTPResponse *http.Response
@@ -6554,8 +6871,11 @@ type ConnectSandboxV2Response struct {
 	JSON201      *Sandbox
 	JSON400      *N400
 	JSON401      *N401
+	JSON403      *N403
 	JSON404      *N404
+	JSON409      *Error
 	JSON500      *N500
+	JSON503      *Error
 }
 
 // Status returns HTTPResponse.Status
@@ -6602,7 +6922,9 @@ func (r CreateTemplateV2Response) StatusCode() int {
 type StartTemplateBuildV2Response struct {
 	Body         []byte
 	HTTPResponse *http.Response
+	JSON400      *N400
 	JSON401      *N401
+	JSON403      *N403
 	JSON500      *N500
 }
 
@@ -6628,6 +6950,7 @@ type CreateTemplateV3Response struct {
 	JSON202      *TemplateRequestResponseV3
 	JSON400      *N400
 	JSON401      *N401
+	JSON403      *N403
 	JSON500      *N500
 }
 
@@ -7143,6 +7466,23 @@ func (c *ClientWithResponses) ListSandboxesV2WithResponse(ctx context.Context, p
 	return ParseListSandboxesV2Response(rsp)
 }
 
+// CreateSandboxV2WithBodyWithResponse request with arbitrary body returning *CreateSandboxV2Response
+func (c *ClientWithResponses) CreateSandboxV2WithBodyWithResponse(ctx context.Context, params *CreateSandboxV2Params, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*CreateSandboxV2Response, error) {
+	rsp, err := c.CreateSandboxV2WithBody(ctx, params, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseCreateSandboxV2Response(rsp)
+}
+
+func (c *ClientWithResponses) CreateSandboxV2WithResponse(ctx context.Context, params *CreateSandboxV2Params, body CreateSandboxV2JSONRequestBody, reqEditors ...RequestEditorFn) (*CreateSandboxV2Response, error) {
+	rsp, err := c.CreateSandboxV2(ctx, params, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseCreateSandboxV2Response(rsp)
+}
+
 // ConnectSandboxV2WithBodyWithResponse request with arbitrary body returning *ConnectSandboxV2Response
 func (c *ClientWithResponses) ConnectSandboxV2WithBodyWithResponse(ctx context.Context, sandboxID SandboxID, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ConnectSandboxV2Response, error) {
 	rsp, err := c.ConnectSandboxV2WithBody(ctx, sandboxID, contentType, body, reqEditors...)
@@ -7575,6 +7915,13 @@ func ParseCreateSandboxResponse(rsp *http.Response) (*CreateSandboxResponse, err
 		}
 		response.JSON401 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest N403
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 408:
 		var dest Error
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
@@ -7777,6 +8124,13 @@ func ParseConnectSandboxResponse(rsp *http.Response) (*ConnectSandboxResponse, e
 		}
 		response.JSON401 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest N403
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
 		var dest N404
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
@@ -7926,6 +8280,13 @@ func ParseUpdateSandboxInjectionsResponse(rsp *http.Response) (*UpdateSandboxInj
 			return nil, err
 		}
 		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Error
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
 		var dest N500
@@ -8089,6 +8450,13 @@ func ParsePauseSandboxResponse(rsp *http.Response) (*PauseSandboxResponse, error
 		}
 		response.JSON500 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 501:
+		var dest Error
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON501 = &dest
+
 	}
 
 	return response, nil
@@ -8244,12 +8612,26 @@ func ParseResumeSandboxResponse(rsp *http.Response) (*ResumeSandboxResponse, err
 		}
 		response.JSON201 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest N400
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
 		var dest N401
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
 			return nil, err
 		}
 		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest N403
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
 		var dest N404
@@ -9137,6 +9519,102 @@ func ParseListSandboxesV2Response(rsp *http.Response) (*ListSandboxesV2Response,
 	return response, nil
 }
 
+// ParseCreateSandboxV2Response parses an HTTP response from a CreateSandboxV2WithResponse call
+func ParseCreateSandboxV2Response(rsp *http.Response) (*CreateSandboxV2Response, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &CreateSandboxV2Response{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 201:
+		var dest Sandbox
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON201 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest N400
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest N401
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest N403
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest Error
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 408:
+		var dest Error
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON408 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Error
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 422:
+		var dest Error
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON422 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest Error
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest N500
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest Error
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
 // ParseConnectSandboxV2Response parses an HTTP response from a ConnectSandboxV2WithResponse call
 func ParseConnectSandboxV2Response(rsp *http.Response) (*ConnectSandboxV2Response, error) {
 	bodyBytes, err := io.ReadAll(rsp.Body)
@@ -9179,6 +9657,13 @@ func ParseConnectSandboxV2Response(rsp *http.Response) (*ConnectSandboxV2Respons
 		}
 		response.JSON401 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest N403
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
 		var dest N404
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
@@ -9186,12 +9671,26 @@ func ParseConnectSandboxV2Response(rsp *http.Response) (*ConnectSandboxV2Respons
 		}
 		response.JSON404 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Error
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
 		var dest N500
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
 			return nil, err
 		}
 		response.JSON500 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest Error
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
 
 	}
 
@@ -9259,12 +9758,26 @@ func ParseStartTemplateBuildV2Response(rsp *http.Response) (*StartTemplateBuildV
 	}
 
 	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest N400
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
 		var dest N401
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
 			return nil, err
 		}
 		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest N403
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
 		var dest N500
@@ -9312,6 +9825,13 @@ func ParseCreateTemplateV3Response(rsp *http.Response) (*CreateTemplateV3Respons
 			return nil, err
 		}
 		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest N403
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
 		var dest N500
