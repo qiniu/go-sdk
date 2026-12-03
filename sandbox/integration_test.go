@@ -149,6 +149,82 @@ func TestIntegrationConnectColdBoot(t *testing.T) {
 	}
 }
 
+func TestIntegrationConnectFromMemorySnapshot(t *testing.T) {
+	saveMemory, coldBoot := true, false
+	for _, tc := range []struct {
+		name       string
+		memory     *bool
+		wantMarker string
+	}{
+		{name: "cold_boot", memory: &coldBoot, wantMarker: "absent"},
+		{name: "restore_memory_by_default", wantMarker: "present"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testClient(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			timeout := int32(120)
+			secure := true
+			sb, err := c.Create(ctx, CreateParams{TemplateID: "base", Timeout: &timeout, Secure: &secure})
+			if err != nil {
+				t.Fatalf("创建用于内存快照验证的沙箱失败: %v", err)
+			}
+			cleanupIntegrationSandbox(t, sb)
+			t.Logf("沙箱 ID: %s", sb.ID())
+
+			// 启动与 Envd 命令流脱离的进程，确保暂停导致的连接断开不影响探针。
+			const prepare = `set -e
+printf qiniu > "$HOME/.qiniu-sdk-memory-restore"
+sync
+nohup env QINIU_SDK_CONNECT_MARKER=qiniu-sdk-memory-marker sleep 300 </dev/null >/dev/null 2>&1 &
+pid=$!
+for attempt in {1..40}; do
+    if tr '\000' '\n' 2>/dev/null < "/proc/$pid/environ" | grep -Fxq 'QINIU_SDK_CONNECT_MARKER=qiniu-sdk-memory-marker'; then
+        printf '%s' "$pid"
+        exit 0
+    fi
+    sleep 0.1
+done
+exit 1`
+			prepared, err := sb.Commands().Run(ctx, prepare, WithTimeout(20*time.Second))
+			if err != nil {
+				t.Fatalf("写入落盘文件并确认暂停前的驻留进程标记失败: %v", err)
+			}
+			pid, err := strconv.Atoi(prepared.Stdout)
+			if err != nil || pid <= 0 {
+				t.Fatal("驻留进程 PID 无效")
+			}
+
+			if err := sb.PauseWithParams(ctx, PauseParams{Memory: &saveMemory}); err != nil {
+				t.Fatalf("保存内存的暂停失败: %v", err)
+			}
+			resumed, err := c.Connect(ctx, sb.ID(), ConnectParams{Memory: tc.memory, Timeout: timeout})
+			if err != nil {
+				t.Fatalf("从内存快照连接失败: %v", err)
+			}
+			if resumed.ID() != sb.ID() {
+				t.Fatalf("连接返回了不同的沙箱: %s", resumed.ID())
+			}
+
+			const check = `set -e
+test "$(cat "$HOME/.qiniu-sdk-memory-restore")" = qiniu
+environ=/proc/%d/environ
+if [ -r "$environ" ] && tr '\000' '\n' < "$environ" | grep -Fxq 'QINIU_SDK_CONNECT_MARKER=qiniu-sdk-memory-marker'; then
+    printf present
+else
+    printf absent
+fi`
+			result, err := resumed.Commands().Run(ctx, fmt.Sprintf(check, pid), WithTimeout(15*time.Second))
+			if err != nil {
+				t.Fatalf("恢复后验证已落盘文件和内存标记失败: %v", err)
+			}
+			if result.Stdout != tc.wantMarker {
+				t.Fatalf("恢复后的驻留进程标记应为 %s，实际为 %q", tc.wantMarker, result.Stdout)
+			}
+		})
+	}
+}
+
 func TestIntegrationEnvironmentVariableInjection(t *testing.T) {
 	c := testClient(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
