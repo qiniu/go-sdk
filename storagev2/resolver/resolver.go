@@ -283,10 +283,8 @@ func (resolver cacheResolver) FeedbackGood(ctx context.Context, host string, ips
 		return
 	}
 	cacheKey := lip + ":" + host
-	cacheValue, status := resolver.cache.Get(cacheKey, func() (cache.CacheValue, error) {
-		return nil, context.Canceled
-	})
-	if status == cache.GetResultFromCache || status == cache.GetResultFromCacheAndRefreshAsync {
+	cacheValue, status := resolver.cache.Get(cacheKey, nil)
+	if status == cache.GetResultFromCache {
 		rcv := cacheValue.(*resolverCacheValue)
 		now := time.Now()
 

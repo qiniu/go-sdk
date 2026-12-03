@@ -129,6 +129,8 @@ func (cache *Cache) loadLocalCache() error {
 	return nil
 }
 
+// Get returns a cached value or uses fallback to obtain a value.
+// A nil fallback reads only valid cached values and skips refresh.
 func (cache *Cache) Get(key string, fallback func() (CacheValue, error)) (CacheValue, GetResult) {
 	cache.cacheMapMutex.Lock()
 	value, ok := cache.cacheMap[key]
@@ -139,7 +141,7 @@ func (cache *Cache) Get(key string, fallback func() (CacheValue, error)) (CacheV
 	}()
 
 	if ok && value.Value.IsValid() {
-		if value.Value.ShouldRefresh() {
+		if fallback != nil && value.Value.ShouldRefresh() {
 			cache.doFallbackAsync(key, fallback)
 			return value.Value, GetResultFromCacheAndRefreshAsync
 		} else {
@@ -147,6 +149,9 @@ func (cache *Cache) Get(key string, fallback func() (CacheValue, error)) (CacheV
 		}
 	}
 
+	if fallback == nil {
+		return nil, NoResultGot
+	}
 	newValue, err := cache.doFallback(key, fallback)
 	if err != nil {
 		if ok {
