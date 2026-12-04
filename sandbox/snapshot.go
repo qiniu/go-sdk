@@ -28,7 +28,7 @@ type SnapshotInfo struct {
 	// Names 快照模板的名称，可能包含命名空间。
 	Names []string
 
-	// 以下字段由 ListSnapshots 返回，服务端省略时为 nil。
+	// 以下详情通过 ListSnapshots 查询。CreateSnapshot 在服务端也返回这些字段时会保留它们，省略的字段为 nil。
 	BuildID            *string
 	CPUCount           *int32
 	MemoryMB           *int32

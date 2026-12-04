@@ -129,8 +129,8 @@ func (cache *Cache) loadLocalCache() error {
 	return nil
 }
 
-// Get returns a cached value or uses fallback to obtain a value.
-// A nil fallback reads only valid cached values and skips refresh.
+// Get 返回缓存值，或通过 fallback 获取值。
+// fallback 为 nil 时仅返回仍有效的值且不触发刷新，缓存缺失或失效均返回 NoResultGot。
 func (cache *Cache) Get(key string, fallback func() (CacheValue, error)) (CacheValue, GetResult) {
 	cache.cacheMapMutex.Lock()
 	value, ok := cache.cacheMap[key]

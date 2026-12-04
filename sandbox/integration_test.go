@@ -4,6 +4,7 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -99,9 +100,14 @@ func TestIntegrationCreateV2(t *testing.T) {
 		Network:    &NetworkConfig{AllowPublicTraffic: &allowPublicTraffic},
 	})
 	if err != nil {
+		var createErr *CreateSandboxError
+		if errors.As(err, &createErr) {
+			registerIntegrationSandboxCleanup(t, c, createErr.SandboxID)
+		}
 		t.Fatalf("CreateV2 失败: %v", err)
 	}
 	cleanupIntegrationSandbox(t, sb)
+	waitForIntegrationEnvd(t, ctx, sb)
 	if _, err := sb.Commands().Run(ctx, "true"); err != nil {
 		t.Fatalf("创建后通过 Envd 执行命令失败: %v", err)
 	}
@@ -109,13 +115,32 @@ func TestIntegrationCreateV2(t *testing.T) {
 
 func cleanupIntegrationSandbox(t *testing.T, sb *Sandbox) {
 	t.Helper()
+	registerIntegrationSandboxCleanup(t, sb.client, sb.ID())
+}
+
+func registerIntegrationSandboxCleanup(t *testing.T, c *Client, id string) {
+	t.Helper()
 	t.Cleanup(func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cleanupCancel()
-		if err := sb.Kill(cleanupCtx); err != nil {
-			t.Errorf("清理沙箱 %s 失败: %v", sb.ID(), err)
+		if err := c.Kill(cleanupCtx, id); err != nil {
+			t.Errorf("清理沙箱 %s 失败: %v", id, err)
 		}
 	})
+}
+
+func waitForIntegrationEnvd(t *testing.T, ctx context.Context, sb *Sandbox) {
+	t.Helper()
+	_, err := pollLoop(ctx, defaultPollOpts(500*time.Millisecond), func() (bool, struct{}, error) {
+		ready, err := sb.IsRunning(ctx)
+		if isRetryable(err) {
+			return false, struct{}{}, nil
+		}
+		return ready, struct{}{}, err
+	})
+	if err != nil {
+		t.Fatalf("等待 Envd 就绪失败: %v", err)
+	}
 }
 
 func TestIntegrationConnectColdBoot(t *testing.T) {
@@ -129,6 +154,7 @@ func TestIntegrationConnectColdBoot(t *testing.T) {
 		t.Fatalf("创建用于冷启动验证的沙箱失败: %v", err)
 	}
 	cleanupIntegrationSandbox(t, sb)
+	waitForIntegrationEnvd(t, ctx, sb)
 	if _, err := sb.Commands().Run(ctx, `printf qiniu > "$HOME/.qiniu-sdk-cold-boot"`); err != nil {
 		t.Fatalf("通过 Envd 写入测试文件失败: %v", err)
 	}
@@ -140,6 +166,7 @@ func TestIntegrationConnectColdBoot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Connect 冷启动失败: %v", err)
 	}
+	waitForIntegrationEnvd(t, ctx, resumed)
 	result, err := resumed.Commands().Run(ctx, `cat "$HOME/.qiniu-sdk-cold-boot"`)
 	if err != nil {
 		t.Fatalf("恢复后通过 Envd 读取测试文件失败: %v", err)
@@ -170,6 +197,7 @@ func TestIntegrationConnectFromMemorySnapshot(t *testing.T) {
 				t.Fatalf("创建用于内存快照验证的沙箱失败: %v", err)
 			}
 			cleanupIntegrationSandbox(t, sb)
+			waitForIntegrationEnvd(t, ctx, sb)
 			t.Logf("沙箱 ID: %s", sb.ID())
 
 			// 启动与 Envd 命令流脱离的进程，确保暂停导致的连接断开不影响探针。
@@ -205,6 +233,7 @@ exit 1`
 			if resumed.ID() != sb.ID() {
 				t.Fatalf("连接返回了不同的沙箱: %s", resumed.ID())
 			}
+			waitForIntegrationEnvd(t, ctx, resumed)
 
 			const check = `set -e
 test "$(cat "$HOME/.qiniu-sdk-memory-restore")" = qiniu

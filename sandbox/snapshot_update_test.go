@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -234,6 +235,7 @@ func TestConnectDoesNotHideUnconfirmedColdBoot(t *testing.T) {
 		calls++
 		w.Header().Set("Content-Type", "application/json")
 		if calls == 1 {
+			w.Header().Set("Should-Retry", "true")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = w.Write([]byte(`{"error_code":"sandbox_filesystem_boot_unconfirmed","message":"cold boot could not be confirmed"}`))
 			return
@@ -252,6 +254,53 @@ func TestConnectDoesNotHideUnconfirmedColdBoot(t *testing.T) {
 	require.ErrorAs(t, err, &apiErr)
 	assert.Equal(t, "sandbox_filesystem_boot_unconfirmed", apiErr.Code)
 	assert.Equal(t, 1, calls)
+}
+
+func TestConnectHonorsRetryHeaders(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		shouldRetry string
+		retryAfter  string
+		wantTimeout bool
+	}{
+		{name: "explicit stop", shouldRetry: "false"},
+		{name: "delay exceeds limit", retryAfter: "3600"},
+		{name: "HTTP date exceeds retry limit", retryAfter: time.Now().UTC().Add(time.Hour).Format(http.TimeFormat)},
+		{name: "honor server delay", retryAfter: "2", wantTimeout: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls atomic.Int32
+			mux := http.NewServeMux()
+			mux.HandleFunc("POST /v2/sandboxes/sb-1/connect", func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) > 1 {
+					t.Error("unexpected retry")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Should-Retry", tt.shouldRetry)
+				w.Header().Set("Retry-After", tt.retryAfter)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"message":"unavailable"}`))
+			})
+			server := httptest.NewServer(mux)
+			defer server.Close()
+			retries := 1
+			c, err := NewClient(&Config{
+				Endpoint: server.URL, RetryMax: &retries, RetryBackoff: func(int) time.Duration { return 0 },
+			})
+			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			_, err = c.Connect(ctx, "sb-1", ConnectParams{})
+			if tt.wantTimeout {
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+			} else {
+				var apiErr *APIError
+				require.ErrorAs(t, err, &apiErr)
+				assert.Equal(t, http.StatusServiceUnavailable, apiErr.StatusCode)
+			}
+			assert.EqualValues(t, 1, calls.Load())
+		})
+	}
 }
 
 func TestNewCreateAndInjectionFields(t *testing.T) {
@@ -342,6 +391,7 @@ func TestIsSnapshotRetryable(t *testing.T) {
 }
 
 func TestParseRetryAfter(t *testing.T) {
+	now := time.Date(2015, time.October, 21, 7, 28, 0, 0, time.UTC)
 	tests := []struct {
 		name  string
 		value string
@@ -352,12 +402,14 @@ func TestParseRetryAfter(t *testing.T) {
 		{name: "zero", value: "0", ok: true},
 		{name: "seconds", value: "7", want: 7 * time.Second, ok: true},
 		{name: "negative", value: "-1"},
-		{name: "HTTP date", value: "Wed, 21 Oct 2015 07:28:00 GMT"},
+		{name: "future HTTP date", value: now.Add(7 * time.Second).Format(http.TimeFormat), want: 7 * time.Second, ok: true},
+		{name: "past HTTP date", value: now.Add(-time.Second).Format(http.TimeFormat), ok: true},
+		{name: "invalid HTTP date", value: "invalid date"},
 		{name: "overflow", value: strings.Repeat("9", 100)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, ok := parseRetryAfter(tt.value)
+			got, ok := parseRetryAfter(tt.value, now)
 			assert.Equal(t, tt.ok, ok)
 			assert.Equal(t, tt.want, got)
 		})

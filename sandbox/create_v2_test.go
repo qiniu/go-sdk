@@ -21,15 +21,18 @@ func TestCreateV2RetryUsesSameRequest(t *testing.T) {
 		name        string
 		status      int
 		shouldRetry string
+		retryAfter  string
 		wantRetry   bool
 	}{
-		{"request in flight", http.StatusConflict, "true", true},
-		{"concurrency limit", http.StatusTooManyRequests, "true", true},
-		{"retryable capacity refusal", http.StatusServiceUnavailable, "true", true},
-		{"terminal service error", http.StatusServiceUnavailable, "false", false},
-		{"service error without retry guidance", http.StatusServiceUnavailable, "", false},
-		{"different request", http.StatusConflict, "false", false},
-		{"unknown outcome", http.StatusUnprocessableEntity, "false", false},
+		{"request in flight", http.StatusConflict, "true", "", true},
+		{"concurrency limit", http.StatusTooManyRequests, "true", "", true},
+		{"retryable capacity refusal", http.StatusServiceUnavailable, "true", "", true},
+		{"retry delay exceeds limit", http.StatusServiceUnavailable, "true", "3600", false},
+		{"HTTP date exceeds retry limit", http.StatusServiceUnavailable, "true", time.Now().UTC().Add(time.Hour).Format(http.TimeFormat), false},
+		{"terminal service error", http.StatusServiceUnavailable, "false", "", false},
+		{"service error without retry guidance", http.StatusServiceUnavailable, "", "", false},
+		{"different request", http.StatusConflict, "false", "", false},
+		{"unknown outcome", http.StatusUnprocessableEntity, "false", "", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -53,6 +56,9 @@ func TestCreateV2RetryUsesSameRequest(t *testing.T) {
 					if tt.shouldRetry != "" {
 						w.Header().Set("Should-Retry", tt.shouldRetry)
 					}
+					if tt.retryAfter != "" {
+						w.Header().Set("Retry-After", tt.retryAfter)
+					}
 					w.WriteHeader(tt.status)
 					_, _ = io.WriteString(w, `{"message":"not ready"}`)
 					return
@@ -65,16 +71,23 @@ func TestCreateV2RetryUsesSameRequest(t *testing.T) {
 			server := httptest.NewServer(mux)
 			defer server.Close()
 			retries := 1
-			c, err := NewClient(&Config{
-				Endpoint: server.URL, RetryMax: &retries, RetryBackoff: func(int) time.Duration { return 0 },
-			})
-			require.NoError(t, err)
 			cpu, publicTraffic, secure := int32(2), false, true
 			mcp := map[string]any{"demo": map[string]any{}}
+			c, err := NewClient(&Config{
+				Endpoint: server.URL, RetryMax: &retries,
+				RetryBackoff: func(int) time.Duration {
+					cpu = 4
+					mcp["changed"] = true
+					return 0
+				},
+			})
+			require.NoError(t, err)
 			injections := []SandboxInjectionSpec{{EnvironmentVariable: &VariableInjection{
 				SecretName: "TOKEN", SecretValue: "demo", AllowedHosts: []string{"example.com"},
 			}}}
-			sb, err := c.CreateV2(context.Background(), CreateParams{
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			sb, err := c.CreateV2(ctx, CreateParams{
 				TemplateID: "base", CPUCount: &cpu, Secure: &secure, MCP: mcp, Injections: &injections,
 				Network: &NetworkConfig{AllowPublicTraffic: &publicTraffic},
 			})
@@ -144,6 +157,7 @@ func TestCreateV2DoesNotReplayLostResponse(t *testing.T) {
 
 func TestCreateV2RequiresEnvdAuthentication(t *testing.T) {
 	mux := http.NewServeMux()
+	var lookups atomic.Int32
 	mux.HandleFunc("POST /v2/sandboxes", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
@@ -151,7 +165,15 @@ func TestCreateV2RequiresEnvdAuthentication(t *testing.T) {
 	})
 	mux.HandleFunc("GET /sandboxes/sb-1", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if lookups.Add(1) == 2 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"message":"detail unavailable"}`)
+			return
+		}
 		_, _ = io.WriteString(w, `{"sandboxID":"sb-1"}`)
+	})
+	mux.HandleFunc("DELETE /sandboxes/sb-1", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
 	})
 	server := httptest.NewServer(mux)
 	defer server.Close()
@@ -161,6 +183,18 @@ func TestCreateV2RequiresEnvdAuthentication(t *testing.T) {
 	secure := false
 	_, err = c.CreateV2(context.Background(), CreateParams{TemplateID: "base", Secure: &secure})
 	require.ErrorContains(t, err, "Secure cannot be false")
-	_, err = c.CreateV2(context.Background(), CreateParams{TemplateID: "base"})
+	sb, err := c.CreateV2(context.Background(), CreateParams{TemplateID: "base"})
+	assert.Nil(t, sb)
 	require.ErrorContains(t, err, "sb-1: missing Envd access token")
+	var createErr *CreateSandboxError
+	require.ErrorAs(t, err, &createErr)
+	assert.Equal(t, "sb-1", createErr.SandboxID)
+	require.NoError(t, c.Kill(context.Background(), createErr.SandboxID))
+
+	_, err = c.CreateV2(context.Background(), CreateParams{TemplateID: "base"})
+	require.ErrorAs(t, err, &createErr)
+	assert.Equal(t, "sb-1", createErr.SandboxID)
+	var apiErr *APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, http.StatusServiceUnavailable, apiErr.StatusCode)
 }

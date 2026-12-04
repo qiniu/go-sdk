@@ -222,6 +222,13 @@
 // 通过 E2B-Traffic-Access-Token Header 传入。返回空字符串表示响应未提供该令牌，
 // 不能使用 envd 认证令牌替代；不要将流量令牌写入日志或公开 URL。
 //
+// 通过 [CreateParams.Injections] 中的 [SandboxInjectionSpec.EnvironmentVariable] 配置 [VariableInjection]，
+// 例如把 API 密钥配置到名为 MY_API_KEY 的环境变量，并把 api.example.com 加到 AllowedHosts。
+// 沙箱内读取到的是占位符。出站 HTTPS 代理仅向列出的确切域名发送真实值，默认在请求头中替换，
+// 可通过 [VariableInjection.InjectionLocation] 配置请求头和请求体的替换位置。
+// [Client.GetInjections] 仅返回变量名、允许的域名和替换位置。
+// 使用 [Client.UpdateInjections] 轮换时，按原变量名重新提供真实值，并传入需要保留的其他用户规则。
+//
 // # 轮询选项
 //
 // [Client.CreateAndWait]、[Client.WaitForReady] 和 [Client.WaitForBuild] 支持

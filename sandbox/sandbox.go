@@ -1,9 +1,11 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -155,7 +157,7 @@ func (s *Sandbox) SetTimeout(ctx context.Context, timeout time.Duration) error {
 	return s.client.SetTimeout(ctx, s.sandboxID, timeout)
 }
 
-// UpdateInjections 替换当前沙箱的全部运行时请求注入规则。
+// UpdateInjections 替换当前沙箱由用户配置的运行时请求注入规则。
 // 具体行为参见 [Client.UpdateInjections]。
 func (s *Sandbox) UpdateInjections(ctx context.Context, injections []SandboxInjectionSpec) error {
 	return s.client.UpdateInjections(ctx, s.sandboxID, injections)
@@ -208,6 +210,8 @@ func (c *Client) Create(ctx context.Context, params CreateParams) (*Sandbox, err
 
 // CreateV2 创建启用 Envd 认证的沙箱。模板必须支持 Envd 认证，默认存活时间为 300 秒。
 // 服务端返回 Should-Retry: true 时，SDK 使用同一个幂等键和请求体自动重试。
+// 服务端指定的重试间隔超过 10 秒时直接返回原错误。
+// 创建成功后无法获取 Envd 认证时，返回包含沙箱 ID 的 [CreateSandboxError]。
 // 调用结果不确定时，先核对创建结果。服务端已开启幂等保护时，可用首次调用前保存的
 // [CreateParams.IdempotencyKey] 和原参数再试。
 func (c *Client) CreateV2(ctx context.Context, params CreateParams) (*Sandbox, error) {
@@ -239,7 +243,12 @@ func (c *Client) createSandbox(ctx context.Context, params CreateParams, v2 bool
 	}
 	retryable := isRetryable
 	var retryAfter func(error) (time.Duration, bool)
+	var v2Body []byte
 	if v2 {
+		v2Body, err = json.Marshal(createV2Body(apiParams))
+		if err != nil {
+			return nil, fmt.Errorf("encode v2 sandbox request: %w", err)
+		}
 		retryable = isCreateV2Retryable
 		retryAfter = apiRetryAfter
 		editors = append(editors, func(_ context.Context, req *http.Request) error {
@@ -252,9 +261,9 @@ func (c *Client) createSandbox(ctx context.Context, params CreateParams, v2 bool
 	var created *apis.Sandbox
 	err = c.retryCallWithPolicy(ctx, func() error {
 		if v2 {
-			resp, err := c.api.CreateSandboxV2WithResponse(ctx, &apis.CreateSandboxV2Params{
+			resp, err := c.api.CreateSandboxV2WithBodyWithResponse(ctx, &apis.CreateSandboxV2Params{
 				IdempotencyKey: &idempotencyKey,
-			}, createV2Body(apiParams), editors...)
+			}, "application/json", bytes.NewReader(v2Body), editors...)
 			if err != nil {
 				return err
 			}
@@ -282,23 +291,28 @@ func (c *Client) createSandbox(ctx context.Context, params CreateParams, v2 bool
 	sb := newSandbox(c, created)
 	if !sb.envdTokenLoaded || (v2 && *sb.envdAccessToken == "") {
 		if tErr := sb.refreshEnvdToken(ctx); tErr != nil {
-			return nil, fmt.Errorf("create sandbox %s: %w", sb.sandboxID, tErr)
+			return nil, &CreateSandboxError{SandboxID: sb.sandboxID, Err: tErr}
 		}
 	}
 	if v2 && (sb.envdAccessToken == nil || *sb.envdAccessToken == "") {
-		return nil, fmt.Errorf("create sandbox %s: missing Envd access token", sb.sandboxID)
+		return nil, &CreateSandboxError{SandboxID: sb.sandboxID, Err: errors.New("missing Envd access token")}
 	}
 	return sb, nil
 }
 
 func isCreateV2Retryable(err error) bool {
 	var apiErr *APIError
-	return errors.As(err, &apiErr) && apiErr.shouldRetry != nil && *apiErr.shouldRetry
+	return errors.As(err, &apiErr) && apiErr.shouldRetry != nil && *apiErr.shouldRetry &&
+		apiErr.retryAfter <= maxSandboxRetryAfter
 }
+
+// maxSandboxRetryAfter 是 v2 创建和连接允许的最长服务端重试间隔。
+const maxSandboxRetryAfter = 10 * time.Second
 
 // Connect 通过 v2 接口连接到一个已有的沙箱；沙箱处于暂停状态时会被恢复。
 // 连接会将存活时间延长到至少 params.Timeout 秒（为 0 时使用服务端默认 300 秒），不会缩短现有存活时间。
 // 可重试的服务端错误或网络错误会自动重试。服务端无法确认冷启动时直接返回该错误。
+// 服务端明确要求停止重试，或指定的重试间隔超过 10 秒时，也会直接返回原错误。
 func (c *Client) Connect(ctx context.Context, sandboxID string, params ConnectParams) (*Sandbox, error) {
 	var resp *apis.ConnectSandboxV2Response
 	err := c.retryCallWithPolicy(ctx, func() error {
@@ -313,11 +327,12 @@ func (c *Client) Connect(ctx context.Context, sandboxID string, params ConnectPa
 		return nil
 	}, func(err error) bool {
 		var apiErr *APIError
-		if errors.As(err, &apiErr) && apiErr.Code == "sandbox_filesystem_boot_unconfirmed" {
+		if errors.As(err, &apiErr) && (apiErr.Code == "sandbox_filesystem_boot_unconfirmed" ||
+			(apiErr.shouldRetry != nil && !*apiErr.shouldRetry) || apiErr.retryAfter > maxSandboxRetryAfter) {
 			return false
 		}
 		return isRetryable(err)
-	}, nil)
+	}, apiRetryAfter)
 	if err != nil {
 		return nil, err
 	}
@@ -530,7 +545,7 @@ func (c *Client) GetInjections(ctx context.Context, sandboxID string) ([]MaskedS
 	return maskedSandboxInjectionsFromAPI(resp.JSON200.Injections)
 }
 
-// UpdateInjections 替换指定沙箱的全部运行时请求注入规则。
+// UpdateInjections 替换指定沙箱由用户配置的运行时请求注入规则。
 // 通过 [CreateParams.Injections] 声明环境变量名。运行或暂停后可按原变量名更新配置，省略该项会撤销它。
 // 普通规则变更应用于新的出站 HTTPS 连接。环境变量注入的密钥更新也应用于已拦截连接上的后续请求。
 func (c *Client) UpdateInjections(ctx context.Context, sandboxID string, injections []SandboxInjectionSpec) error {

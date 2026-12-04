@@ -158,7 +158,7 @@ type VariableInjection struct {
 }
 
 // VariableInjectionLocation 指定替换占位符的位置。
-// 显式配置时，省略的字段视为 false，且至少一个字段为 true。
+// 显式配置时，SDK 会发送 Header 和 Body 的值。服务端要求至少一个字段为 true。
 type VariableInjectionLocation struct {
 	// Header 控制是否替换请求头值中的占位符。
 	Header bool
