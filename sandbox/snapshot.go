@@ -27,6 +27,33 @@ type SnapshotInfo struct {
 	SnapshotID string
 	// Names 快照模板的名称，可能包含命名空间。
 	Names []string
+
+	// 以下详情通过 ListSnapshots 查询。CreateSnapshot 在服务端也返回这些字段时会保留它们，省略的字段为 nil。
+	BuildID            *string
+	CPUCount           *int32
+	MemoryMB           *int32
+	DiskSizeMB         *int32
+	CreatedAt          *time.Time
+	CapturedAt         *time.Time
+	ObjectStorageBytes *int64
+}
+
+func snapshotInfoFromAPI(item apis.SnapshotInfo) SnapshotInfo {
+	info := SnapshotInfo{
+		SnapshotID:         item.SnapshotID,
+		Names:              item.Names,
+		CPUCount:           item.CPUCount,
+		MemoryMB:           item.MemoryMB,
+		DiskSizeMB:         item.DiskSizeMB,
+		CreatedAt:          item.CreatedAt,
+		CapturedAt:         item.CapturedAt,
+		ObjectStorageBytes: item.ObjectStorageBytes,
+	}
+	if item.BuildID != nil {
+		id := item.BuildID.String()
+		info.BuildID = &id
+	}
+	return info
 }
 
 // ListSnapshotsParams 查询持久快照的过滤和分页参数。
@@ -53,6 +80,7 @@ type SnapshotPage struct {
 // 每次新捕获都必须使用新键，包括同名快照的新版本。服务端在捕获完成后保留幂等记录 35 分钟；过期后重用该键可能发起新的捕获。
 // 取消等待不会取消已接受的捕获。结果不确定时，使用 ListSnapshots 按来源沙箱或名称核对；核对前不要换键发起新捕获。
 // 自动重试 408、502、504、error_code 为 api_shutdown 的 503 和网络错误；500 及其他 503 会直接返回。
+// 服务端指定的重试间隔超过 10 秒时直接返回原错误。
 func (c *Client) CreateSnapshot(ctx context.Context, sandboxID string, params CreateSnapshotParams) (*SnapshotInfo, error) {
 	key := params.IdempotencyKey
 	if key == "" || len(key) > 128 {
@@ -68,9 +96,10 @@ func (c *Client) CreateSnapshot(ctx context.Context, sandboxID string, params Cr
 		if resp.JSON201 == nil {
 			return newAPIError(resp.HTTPResponse, resp.Body)
 		}
-		result = &SnapshotInfo{SnapshotID: resp.JSON201.SnapshotID, Names: resp.JSON201.Names}
+		info := snapshotInfoFromAPI(*resp.JSON201)
+		result = &info
 		return nil
-	}, isSnapshotRetryable, snapshotRetryAfter)
+	}, isSnapshotRetryable, apiRetryAfter)
 	return result, err
 }
 
@@ -87,14 +116,6 @@ func isSnapshotRetryable(err error) bool {
 		}
 	}
 	return isRetryableError(err)
-}
-
-func snapshotRetryAfter(err error) (time.Duration, bool) {
-	var apiErr *APIError
-	if errors.As(err, &apiErr) {
-		return apiErr.retryAfter, apiErr.hasRetryAfter
-	}
-	return 0, false
 }
 
 // CreateSnapshot 创建当前沙箱的持久快照。
@@ -117,7 +138,7 @@ func (c *Client) ListSnapshots(ctx context.Context, params *ListSnapshotsParams)
 	}
 	page := &SnapshotPage{Items: make([]SnapshotInfo, len(*resp.JSON200)), NextToken: resp.HTTPResponse.Header.Get("X-Next-Token")}
 	for i, item := range *resp.JSON200 {
-		page.Items[i] = SnapshotInfo{SnapshotID: item.SnapshotID, Names: item.Names}
+		page.Items[i] = snapshotInfoFromAPI(item)
 	}
 	return page, nil
 }

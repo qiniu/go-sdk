@@ -7,10 +7,12 @@ import (
 	"context"
 	"net"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/qiniu/go-sdk/v7/storagev2/resolver"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDefaultResolver(t *testing.T) {
@@ -23,12 +25,12 @@ func TestDefaultResolver(t *testing.T) {
 }
 
 type mockResolver struct {
-	m map[string][]net.IP
-	c map[string]int
+	m     map[string][]net.IP
+	calls atomic.Int32
 }
 
 func (mr *mockResolver) Resolve(ctx context.Context, host string) ([]net.IP, error) {
-	mr.c[host]++
+	mr.calls.Add(1)
 	return mr.m[host], nil
 }
 
@@ -44,7 +46,7 @@ func TestCacheResolver(t *testing.T) {
 	defer os.Remove(tmpFile.Name())
 	defer tmpFile.Close()
 
-	mr := &mockResolver{m: map[string][]net.IP{"upload.qiniup.com": {net.IPv4(1, 1, 1, 1), net.IPv4(1, 1, 2, 2)}}, c: make(map[string]int)}
+	mr := &mockResolver{m: map[string][]net.IP{"upload.qiniup.com": {net.IPv4(1, 1, 1, 1), net.IPv4(1, 1, 2, 2)}}}
 	resolver, err := resolver.NewCacheResolver(mr, &resolver.CacheResolverConfig{
 		PersistentFilePath: tmpFile.Name(),
 		CacheRefreshAfter:  3 * time.Second,
@@ -62,7 +64,7 @@ func TestCacheResolver(t *testing.T) {
 			t.Fatal("Unexpected ips")
 		}
 	}
-	if mr.c["upload.qiniup.com"] != 1 {
+	if mr.calls.Load() != 1 {
 		t.Fatal("Unexpected cache")
 	}
 
@@ -76,7 +78,7 @@ func TestCacheResolver(t *testing.T) {
 	if len(ips) != 1 || !ips[0].Equal(net.IPv4(1, 1, 1, 1)) {
 		t.Fatal("Unexpected ips")
 	}
-	if mr.c["upload.qiniup.com"] != 1 {
+	if mr.calls.Load() != 1 {
 		t.Fatal("Unexpected cache")
 	}
 }
@@ -91,7 +93,6 @@ func TestCacheResolverMaxLifetime(t *testing.T) {
 
 	mr := &mockResolver{
 		m: map[string][]net.IP{"upload.qiniup.com": {net.IPv4(1, 1, 1, 1)}},
-		c: make(map[string]int),
 	}
 	r, err := resolver.NewCacheResolver(mr, &resolver.CacheResolverConfig{
 		PersistentFilePath: tmpFile.Name(),
@@ -111,8 +112,8 @@ func TestCacheResolverMaxLifetime(t *testing.T) {
 	if len(ips) != 1 || !ips[0].Equal(net.IPv4(1, 1, 1, 1)) {
 		t.Fatal("Unexpected ips")
 	}
-	if mr.c["upload.qiniup.com"] != 1 {
-		t.Fatalf("Expected 1 resolve call, got %d", mr.c["upload.qiniup.com"])
+	if got := mr.calls.Load(); got != 1 {
+		t.Fatalf("Expected 1 resolve call, got %d", got)
 	}
 
 	// 每隔 500ms 调用 FeedbackGood 延长缓存，持续 4 秒（超过 CacheMaxLifetime 3s）
@@ -131,10 +132,7 @@ func TestCacheResolverMaxLifetime(t *testing.T) {
 		t.Fatal("Unexpected ips")
 	}
 
-	// 等待异步刷新完成
-	time.Sleep(1 * time.Second)
-
-	if mr.c["upload.qiniup.com"] != 2 {
-		t.Fatalf("Expected 2 resolve calls after max lifetime, got %d", mr.c["upload.qiniup.com"])
-	}
+	require.Eventually(t, func() bool {
+		return mr.calls.Load() == 2
+	}, time.Second, 10*time.Millisecond, "expected one asynchronous DNS refresh after max lifetime")
 }

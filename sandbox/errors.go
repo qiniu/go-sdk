@@ -3,6 +3,7 @@ package sandbox
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -11,6 +12,25 @@ import (
 
 	"connectrpc.com/connect"
 )
+
+// CreateSandboxError 表示沙箱已经创建成功，但 SDK 获取 Envd 认证信息失败。
+// 调用方可用 SandboxID 调用 [Client.Kill] 清理沙箱。
+type CreateSandboxError struct {
+	// SandboxID 是已创建的沙箱 ID。
+	SandboxID string
+	// Err 是获取 Envd 认证信息时的错误。
+	Err error
+}
+
+// Error 返回包含沙箱 ID 的错误描述。
+func (e *CreateSandboxError) Error() string {
+	return fmt.Sprintf("create sandbox %s: %v", e.SandboxID, e.Err)
+}
+
+// Unwrap 返回获取 Envd 认证信息时的原始错误。
+func (e *CreateSandboxError) Unwrap() error {
+	return e.Err
+}
 
 // APIError 表示 API 返回的非预期 HTTP 响应。
 type APIError struct {
@@ -26,6 +46,7 @@ type APIError struct {
 
 	retryAfter    time.Duration
 	hasRetryAfter bool
+	shouldRetry   *bool
 }
 
 // Error 实现 error 接口。
@@ -45,7 +66,7 @@ func (e *APIError) Error() string {
 
 // newAPIError 从 HTTP 响应创建 APIError，提取 X-Reqid 头并解析 JSON body。
 func newAPIError(resp *http.Response, body []byte) *APIError {
-	retryAfter, hasRetryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+	retryAfter, hasRetryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 	e := &APIError{
 		StatusCode:    resp.StatusCode,
 		Body:          body,
@@ -53,16 +74,36 @@ func newAPIError(resp *http.Response, body []byte) *APIError {
 		retryAfter:    retryAfter,
 		hasRetryAfter: hasRetryAfter,
 	}
+	if retry, err := strconv.ParseBool(resp.Header.Get("Should-Retry")); err == nil {
+		e.shouldRetry = &retry
+	}
 	e.Code, e.Message = parseAPIErrorBody(body)
 	return e
 }
 
-func parseRetryAfter(value string) (time.Duration, bool) {
-	seconds, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
-	if err != nil || seconds < 0 || seconds > int64((1<<63-1)/int64(time.Second)) {
+func apiRetryAfter(err error) (time.Duration, bool) {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.retryAfter, apiErr.hasRetryAfter
+	}
+	return 0, false
+}
+
+func parseRetryAfter(value string, now time.Time) (time.Duration, bool) {
+	value = strings.TrimSpace(value)
+	if value != "" && strings.Trim(value, "0123456789") == "" {
+		const maxDelay = time.Duration(1<<63 - 1)
+		seconds, err := strconv.ParseUint(value, 10, 64)
+		if err != nil || seconds > uint64(maxDelay/time.Second) {
+			return maxDelay, true
+		}
+		return time.Duration(seconds) * time.Second, true
+	}
+	retryAt, err := http.ParseTime(value)
+	if err != nil {
 		return 0, false
 	}
-	return time.Duration(seconds) * time.Second, true
+	return max(0, retryAt.Sub(now)), true
 }
 
 // parseAPIErrorBody 尝试从 JSON body 中解析 code 和 message 字段。

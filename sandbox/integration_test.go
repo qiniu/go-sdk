@@ -4,6 +4,7 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -84,6 +85,203 @@ func TestIntegrationListSandboxes(t *testing.T) {
 	t.Logf("本页共 %d 个沙箱", len(page.Items))
 	for _, sb := range page.Items {
 		t.Logf("  - %s (template=%s)", sb.SandboxID, sb.TemplateID)
+	}
+}
+
+func TestIntegrationCreateV2(t *testing.T) {
+	c := testClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	timeout := int32(90)
+	allowPublicTraffic := false
+	sb, err := c.CreateV2(ctx, CreateParams{
+		TemplateID: "base",
+		Timeout:    &timeout,
+		Network:    &NetworkConfig{AllowPublicTraffic: &allowPublicTraffic},
+	})
+	if err != nil {
+		var createErr *CreateSandboxError
+		if errors.As(err, &createErr) {
+			registerIntegrationSandboxCleanup(t, c, createErr.SandboxID)
+		}
+		t.Fatalf("CreateV2 失败: %v", err)
+	}
+	cleanupIntegrationSandbox(t, sb)
+	waitForIntegrationEnvd(t, ctx, sb)
+	if _, err := sb.Commands().Run(ctx, "true"); err != nil {
+		t.Fatalf("创建后通过 Envd 执行命令失败: %v", err)
+	}
+}
+
+func cleanupIntegrationSandbox(t *testing.T, sb *Sandbox) {
+	t.Helper()
+	registerIntegrationSandboxCleanup(t, sb.client, sb.ID())
+}
+
+func registerIntegrationSandboxCleanup(t *testing.T, c *Client, id string) {
+	t.Helper()
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cleanupCancel()
+		if err := c.Kill(cleanupCtx, id); err != nil {
+			t.Errorf("清理沙箱 %s 失败: %v", id, err)
+		}
+	})
+}
+
+func waitForIntegrationEnvd(t *testing.T, ctx context.Context, sb *Sandbox) {
+	t.Helper()
+	_, err := pollLoop(ctx, defaultPollOpts(500*time.Millisecond), func() (bool, struct{}, error) {
+		ready, err := sb.IsRunning(ctx)
+		if isRetryable(err) {
+			return false, struct{}{}, nil
+		}
+		return ready, struct{}{}, err
+	})
+	if err != nil {
+		t.Fatalf("等待 Envd 就绪失败: %v", err)
+	}
+}
+
+func TestIntegrationConnectColdBoot(t *testing.T) {
+	c := testClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	timeout := int32(90)
+	secure := true
+	sb, err := c.Create(ctx, CreateParams{TemplateID: "base", Timeout: &timeout, Secure: &secure})
+	if err != nil {
+		t.Fatalf("创建用于冷启动验证的沙箱失败: %v", err)
+	}
+	cleanupIntegrationSandbox(t, sb)
+	waitForIntegrationEnvd(t, ctx, sb)
+	if _, err := sb.Commands().Run(ctx, `printf qiniu > "$HOME/.qiniu-sdk-cold-boot"`); err != nil {
+		t.Fatalf("通过 Envd 写入测试文件失败: %v", err)
+	}
+	memory := false
+	if err := sb.PauseWithParams(ctx, PauseParams{Memory: &memory}); err != nil {
+		t.Fatalf("仅保存文件系统的暂停失败: %v", err)
+	}
+	resumed, err := c.Connect(ctx, sb.ID(), ConnectParams{Memory: &memory, Timeout: timeout})
+	if err != nil {
+		t.Fatalf("Connect 冷启动失败: %v", err)
+	}
+	waitForIntegrationEnvd(t, ctx, resumed)
+	result, err := resumed.Commands().Run(ctx, `cat "$HOME/.qiniu-sdk-cold-boot"`)
+	if err != nil {
+		t.Fatalf("恢复后通过 Envd 读取测试文件失败: %v", err)
+	}
+	if result.Stdout != "qiniu" {
+		t.Fatalf("恢复后文件内容不正确，得到 %q", result.Stdout)
+	}
+}
+
+func TestIntegrationConnectFromMemorySnapshot(t *testing.T) {
+	saveMemory, coldBoot := true, false
+	for _, tc := range []struct {
+		name       string
+		memory     *bool
+		wantMarker string
+	}{
+		{name: "cold_boot", memory: &coldBoot, wantMarker: "absent"},
+		{name: "restore_memory_by_default", wantMarker: "present"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testClient(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			timeout := int32(120)
+			secure := true
+			sb, err := c.Create(ctx, CreateParams{TemplateID: "base", Timeout: &timeout, Secure: &secure})
+			if err != nil {
+				t.Fatalf("创建用于内存快照验证的沙箱失败: %v", err)
+			}
+			cleanupIntegrationSandbox(t, sb)
+			waitForIntegrationEnvd(t, ctx, sb)
+			t.Logf("沙箱 ID: %s", sb.ID())
+
+			// 启动与 Envd 命令流脱离的进程，确保暂停导致的连接断开不影响探针。
+			const prepare = `set -e
+printf qiniu > "$HOME/.qiniu-sdk-memory-restore"
+sync
+nohup env QINIU_SDK_CONNECT_MARKER=qiniu-sdk-memory-marker sleep 300 </dev/null >/dev/null 2>&1 &
+pid=$!
+for attempt in {1..40}; do
+    if tr '\000' '\n' 2>/dev/null < "/proc/$pid/environ" | grep -Fxq 'QINIU_SDK_CONNECT_MARKER=qiniu-sdk-memory-marker'; then
+        printf '%s' "$pid"
+        exit 0
+    fi
+    sleep 0.1
+done
+exit 1`
+			prepared, err := sb.Commands().Run(ctx, prepare, WithTimeout(20*time.Second))
+			if err != nil {
+				t.Fatalf("写入落盘文件并确认暂停前的驻留进程标记失败: %v", err)
+			}
+			pid, err := strconv.Atoi(prepared.Stdout)
+			if err != nil || pid <= 0 {
+				t.Fatal("驻留进程 PID 无效")
+			}
+
+			if err := sb.PauseWithParams(ctx, PauseParams{Memory: &saveMemory}); err != nil {
+				t.Fatalf("保存内存的暂停失败: %v", err)
+			}
+			resumed, err := c.Connect(ctx, sb.ID(), ConnectParams{Memory: tc.memory, Timeout: timeout})
+			if err != nil {
+				t.Fatalf("从内存快照连接失败: %v", err)
+			}
+			if resumed.ID() != sb.ID() {
+				t.Fatalf("连接返回了不同的沙箱: %s", resumed.ID())
+			}
+			waitForIntegrationEnvd(t, ctx, resumed)
+
+			const check = `set -e
+test "$(cat "$HOME/.qiniu-sdk-memory-restore")" = qiniu
+environ=/proc/%d/environ
+if [ -r "$environ" ] && tr '\000' '\n' < "$environ" | grep -Fxq 'QINIU_SDK_CONNECT_MARKER=qiniu-sdk-memory-marker'; then
+    printf present
+else
+    printf absent
+fi`
+			result, err := resumed.Commands().Run(ctx, fmt.Sprintf(check, pid), WithTimeout(15*time.Second))
+			if err != nil {
+				t.Fatalf("恢复后验证已落盘文件和内存标记失败: %v", err)
+			}
+			if result.Stdout != tc.wantMarker {
+				t.Fatalf("恢复后的驻留进程标记应为 %s，实际为 %q", tc.wantMarker, result.Stdout)
+			}
+		})
+	}
+}
+
+func TestIntegrationEnvironmentVariableInjection(t *testing.T) {
+	c := testClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	timeout := int32(45)
+	specs := []SandboxInjectionSpec{{EnvironmentVariable: &VariableInjection{
+		SecretName: "QINIU_SDK_TEST_TOKEN", SecretValue: "sdk-test-original", AllowedHosts: []string{"example.com"},
+	}}}
+	sb, err := c.Create(ctx, CreateParams{TemplateID: "base", Timeout: &timeout, Injections: &specs})
+	if err != nil {
+		t.Fatalf("创建配置了环境变量注入的沙箱失败: %v", err)
+	}
+	cleanupIntegrationSandbox(t, sb)
+
+	specs[0].EnvironmentVariable.SecretValue = "sdk-test-rotated"
+	if err := sb.UpdateInjections(ctx, specs); err != nil {
+		t.Fatalf("轮换环境变量注入密钥失败: %v", err)
+	}
+	injections, err := sb.GetInjections(ctx)
+	if err != nil {
+		t.Fatalf("查询环境变量注入失败: %v", err)
+	}
+	if len(injections) != 1 || injections[0].EnvironmentVariable == nil {
+		t.Fatal("查询结果应包含一条环境变量注入")
+	}
+	injection := injections[0].EnvironmentVariable
+	if injection.SecretName != "QINIU_SDK_TEST_TOKEN" || len(injection.AllowedHosts) != 1 || injection.AllowedHosts[0] != "example.com" {
+		t.Fatalf("环境变量注入配置不符合预期: %+v", injection)
 	}
 }
 

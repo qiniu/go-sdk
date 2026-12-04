@@ -102,6 +102,20 @@ func TestCache(t *testing.T) {
 	}
 }
 
+func TestCacheGetWithoutFallback(t *testing.T) {
+	c := NewCache(time.Hour)
+	now := time.Now()
+	cached := integerCacheValue{Value: 1, RefreshAfter: now.Add(-time.Second), ExpiredAt: now.Add(time.Hour)}
+	c.Set("key", cached)
+
+	if got, result := c.Get("key", nil); result != GetResultFromCache || got != cached {
+		t.Fatalf("cache-only read of refreshable entry returned %v, %v", got, result)
+	}
+	if got, result := c.Get("missing", nil); result != NoResultGot || got != nil {
+		t.Fatalf("cache-only read of missing entry returned %v, %v", got, result)
+	}
+}
+
 func TestCachePersist(t *testing.T) {
 	cacheFile, err := os.CreateTemp("", "")
 	if err != nil {

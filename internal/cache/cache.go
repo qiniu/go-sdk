@@ -129,6 +129,8 @@ func (cache *Cache) loadLocalCache() error {
 	return nil
 }
 
+// Get 返回缓存值，或通过 fallback 获取值。
+// fallback 为 nil 时仅返回仍有效的值且不触发刷新，缓存缺失或失效均返回 NoResultGot。
 func (cache *Cache) Get(key string, fallback func() (CacheValue, error)) (CacheValue, GetResult) {
 	cache.cacheMapMutex.Lock()
 	value, ok := cache.cacheMap[key]
@@ -139,7 +141,7 @@ func (cache *Cache) Get(key string, fallback func() (CacheValue, error)) (CacheV
 	}()
 
 	if ok && value.Value.IsValid() {
-		if value.Value.ShouldRefresh() {
+		if fallback != nil && value.Value.ShouldRefresh() {
 			cache.doFallbackAsync(key, fallback)
 			return value.Value, GetResultFromCacheAndRefreshAsync
 		} else {
@@ -147,6 +149,9 @@ func (cache *Cache) Get(key string, fallback func() (CacheValue, error)) (CacheV
 		}
 	}
 
+	if fallback == nil {
+		return nil, NoResultGot
+	}
 	newValue, err := cache.doFallback(key, fallback)
 	if err != nil {
 		if ok {

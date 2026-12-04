@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/qiniu/go-sdk/v7/sandbox/internal/apis"
@@ -144,6 +145,36 @@ type InjectionSpec struct {
 	HTTP *HTTPInjection
 }
 
+// VariableInjection 为指定沙箱配置环境变量注入。
+// 沙箱中的环境变量包含占位符，出站 HTTPS 代理仅向 AllowedHosts 中的确切域名发送真实值。
+type VariableInjection struct {
+	// SecretName 是创建沙箱时设置的环境变量名，也是更新配置时的标识。
+	SecretName string
+	// SecretValue 是由代理替换的真实值。
+	SecretValue string
+	// AllowedHosts 是允许接收真实值的域名列表，仅支持确切域名。
+	AllowedHosts []string
+	// InjectionLocation 为 nil 时，仅替换请求头中的占位符。显式配置时按两个开关的实际值替换。
+	InjectionLocation *VariableInjectionLocation
+}
+
+// VariableInjectionLocation 指定替换占位符的位置。
+// 显式配置时至少一个字段为 true。仅设置 Body=true 时只替换请求体，同时替换时也要设置 Header=true。
+type VariableInjectionLocation struct {
+	// Header 控制是否替换请求头值中的占位符。
+	Header bool
+	// Body 控制是否替换请求体中的占位符。需要扫描的请求体须未压缩且不超过 1 MiB。
+	Body bool
+}
+
+// MaskedVariableInjection 是环境变量注入的查询结果。
+// 服务端仅返回变量名、允许的域名和替换位置。
+type MaskedVariableInjection struct {
+	SecretName        string
+	AllowedHosts      []string
+	InjectionLocation *VariableInjectionLocation
+}
+
 // SandboxInjectionSpec 沙箱注入配置（discriminated union）。
 // 可引用已保存的注入规则 ID，或直接指定注入配置，各字段互斥。
 type SandboxInjectionSpec struct {
@@ -167,6 +198,9 @@ type SandboxInjectionSpec struct {
 
 	// HTTP 自定义 HTTP 注入。
 	HTTP *HTTPInjection
+
+	// EnvironmentVariable 通过沙箱环境变量中的占位符注入出站 HTTPS 请求。
+	EnvironmentVariable *VariableInjection
 }
 
 // MaskedSandboxInjection 沙箱当前的请求注入配置查询结果。
@@ -193,6 +227,9 @@ type MaskedSandboxInjection struct {
 
 	// HTTP 已脱敏的自定义 HTTP 注入配置。
 	HTTP *HTTPInjection
+
+	// EnvironmentVariable 当前环境变量注入的配置元数据。
+	EnvironmentVariable *MaskedVariableInjection
 }
 
 // InjectionRule 预定义的请求注入规则。
@@ -367,8 +404,11 @@ func sandboxInjectionSpecToAPI(spec SandboxInjectionSpec) (apis.SandboxInjection
 	if spec.HTTP != nil {
 		count++
 	}
+	if spec.EnvironmentVariable != nil {
+		count++
+	}
 	if count == 0 {
-		return apis.SandboxInjection{}, fmt.Errorf("SandboxInjectionSpec: exactly one injection type must be set (ByID, OpenAI, Anthropic, Gemini, Qiniu, GitHub, or HTTP), got none")
+		return apis.SandboxInjection{}, fmt.Errorf("SandboxInjectionSpec: exactly one injection type must be set, got none")
 	}
 	if count > 1 {
 		return apis.SandboxInjection{}, fmt.Errorf("SandboxInjectionSpec: exactly one injection type must be set, but got %d", count)
@@ -432,6 +472,32 @@ func sandboxInjectionSpecToAPI(spec SandboxInjectionSpec) (apis.SandboxInjection
 			Body:      spec.HTTP.Body,
 			Type:      apis.HTTP,
 		})
+	case spec.EnvironmentVariable != nil:
+		v := spec.EnvironmentVariable
+		if v.SecretName == "" || v.SecretValue == "" {
+			return apis.SandboxInjection{}, fmt.Errorf("environment variable injection requires SecretName and SecretValue")
+		}
+		if len(v.AllowedHosts) == 0 {
+			return apis.SandboxInjection{}, fmt.Errorf("environment variable injection requires at least one AllowedHosts entry")
+		}
+		for _, host := range v.AllowedHosts {
+			if host == "" || strings.ContainsAny(host, ":/*") {
+				return apis.SandboxInjection{}, fmt.Errorf("environment variable injection AllowedHosts must contain exact domain names without schemes, ports, paths or wildcards")
+			}
+		}
+		injection := apis.VariableInjection{
+			AllowedHosts: v.AllowedHosts,
+			SecretName:   v.SecretName,
+			SecretValue:  &v.SecretValue,
+			Type:         apis.EnvironmentVariable,
+		}
+		if location := v.InjectionLocation; location != nil {
+			if !location.Header && !location.Body {
+				return apis.SandboxInjection{}, fmt.Errorf("environment variable injection InjectionLocation requires Header or Body to be true")
+			}
+			injection.InjectionLocation = &apis.VariableInjectionLocation{Header: &location.Header, Body: &location.Body}
+		}
+		err = si.FromVariableInjection(injection)
 	}
 	return si, err
 }
@@ -535,6 +601,19 @@ func maskedSandboxInjectionFromAPI(inj apis.SandboxInjection) (MaskedSandboxInje
 			return MaskedSandboxInjection{}, err
 		}
 		return MaskedSandboxInjection{HTTP: &HTTPInjection{BaseURL: v.BaseURL, Headers: v.Headers, IfHeaders: v.IfHeaders, IfQueries: v.IfQueries, IfBody: v.IfBody}}, nil
+	case string(apis.EnvironmentVariable):
+		v, err := inj.AsVariableInjection()
+		if err != nil {
+			return MaskedSandboxInjection{}, err
+		}
+		injection := &MaskedVariableInjection{SecretName: v.SecretName, AllowedHosts: v.AllowedHosts}
+		if location := v.InjectionLocation; location != nil {
+			injection.InjectionLocation = &VariableInjectionLocation{
+				Header: location.Header != nil && *location.Header,
+				Body:   location.Body != nil && *location.Body,
+			}
+		}
+		return MaskedSandboxInjection{EnvironmentVariable: injection}, nil
 	default:
 		return MaskedSandboxInjection{}, fmt.Errorf("unknown sandbox injection type: %s", disc)
 	}
