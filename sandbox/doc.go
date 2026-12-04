@@ -226,7 +226,7 @@
 // 例如把 API 密钥配置到名为 MY_API_KEY 的环境变量，并把 api.example.com 加到 AllowedHosts。
 // 沙箱内读取到的是占位符。出站 HTTPS 代理仅向列出的确切域名发送真实值，默认在请求头中替换，
 // 可通过 [VariableInjection.InjectionLocation] 配置请求头和请求体的替换位置。
-// [Client.GetInjections] 仅返回变量名、允许的域名和替换位置。
+// [Client.GetInjections] 对环境变量注入仅返回变量名、允许的域名和替换位置。
 // 使用 [Client.UpdateInjections] 轮换时，按原变量名重新提供真实值，并传入需要保留的其他用户规则。
 //
 // # 轮询选项

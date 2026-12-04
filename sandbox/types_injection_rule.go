@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/qiniu/go-sdk/v7/sandbox/internal/apis"
@@ -153,12 +154,12 @@ type VariableInjection struct {
 	SecretValue string
 	// AllowedHosts 是允许接收真实值的域名列表，仅支持确切域名。
 	AllowedHosts []string
-	// InjectionLocation 为 nil 时，仅替换请求头中的占位符。
+	// InjectionLocation 为 nil 时，仅替换请求头中的占位符。显式配置时按两个开关的实际值替换。
 	InjectionLocation *VariableInjectionLocation
 }
 
 // VariableInjectionLocation 指定替换占位符的位置。
-// 显式配置时，SDK 会发送 Header 和 Body 的值。服务端要求至少一个字段为 true。
+// 显式配置时至少一个字段为 true。仅设置 Body=true 时只替换请求体，同时替换时也要设置 Header=true。
 type VariableInjectionLocation struct {
 	// Header 控制是否替换请求头值中的占位符。
 	Header bool
@@ -473,6 +474,17 @@ func sandboxInjectionSpecToAPI(spec SandboxInjectionSpec) (apis.SandboxInjection
 		})
 	case spec.EnvironmentVariable != nil:
 		v := spec.EnvironmentVariable
+		if v.SecretName == "" || v.SecretValue == "" {
+			return apis.SandboxInjection{}, fmt.Errorf("environment variable injection requires SecretName and SecretValue")
+		}
+		if len(v.AllowedHosts) == 0 {
+			return apis.SandboxInjection{}, fmt.Errorf("environment variable injection requires at least one AllowedHosts entry")
+		}
+		for _, host := range v.AllowedHosts {
+			if host == "" || strings.ContainsAny(host, ":/*") {
+				return apis.SandboxInjection{}, fmt.Errorf("environment variable injection AllowedHosts must contain exact domain names without schemes, ports, paths or wildcards")
+			}
+		}
 		injection := apis.VariableInjection{
 			AllowedHosts: v.AllowedHosts,
 			SecretName:   v.SecretName,
@@ -480,6 +492,9 @@ func sandboxInjectionSpecToAPI(spec SandboxInjectionSpec) (apis.SandboxInjection
 			Type:         apis.EnvironmentVariable,
 		}
 		if location := v.InjectionLocation; location != nil {
+			if !location.Header && !location.Body {
+				return apis.SandboxInjection{}, fmt.Errorf("environment variable injection InjectionLocation requires Header or Body to be true")
+			}
 			injection.InjectionLocation = &apis.VariableInjectionLocation{Header: &location.Header, Body: &location.Body}
 		}
 		err = si.FromVariableInjection(injection)

@@ -204,6 +204,7 @@ func (s *Sandbox) processClient() processconnect.ProcessClient {
 
 // Create 根据指定模板创建一个新的沙箱。
 // 默认自动生成幂等键，在遇到服务端错误或网络错误时自动重试。
+// 创建成功后无法获取 Envd 认证时，可通过 [CreateSandboxError.SandboxID] 获取沙箱 ID 并清理。
 func (c *Client) Create(ctx context.Context, params CreateParams) (*Sandbox, error) {
 	return c.createSandbox(ctx, params, false)
 }
@@ -302,11 +303,10 @@ func (c *Client) createSandbox(ctx context.Context, params CreateParams, v2 bool
 
 func isCreateV2Retryable(err error) bool {
 	var apiErr *APIError
-	return errors.As(err, &apiErr) && apiErr.shouldRetry != nil && *apiErr.shouldRetry &&
-		apiErr.retryAfter <= maxSandboxRetryAfter
+	return errors.As(err, &apiErr) && apiErr.shouldRetry != nil && *apiErr.shouldRetry
 }
 
-// maxSandboxRetryAfter 是 v2 创建和连接允许的最长服务端重试间隔。
+// maxSandboxRetryAfter 是 SDK 接受的最长服务端重试间隔。
 const maxSandboxRetryAfter = 10 * time.Second
 
 // Connect 通过 v2 接口连接到一个已有的沙箱；沙箱处于暂停状态时会被恢复。
@@ -327,9 +327,13 @@ func (c *Client) Connect(ctx context.Context, sandboxID string, params ConnectPa
 		return nil
 	}, func(err error) bool {
 		var apiErr *APIError
-		if errors.As(err, &apiErr) && (apiErr.Code == "sandbox_filesystem_boot_unconfirmed" ||
-			(apiErr.shouldRetry != nil && !*apiErr.shouldRetry) || apiErr.retryAfter > maxSandboxRetryAfter) {
-			return false
+		if errors.As(err, &apiErr) {
+			if apiErr.Code == "sandbox_filesystem_boot_unconfirmed" {
+				return false
+			}
+			if apiErr.shouldRetry != nil {
+				return *apiErr.shouldRetry
+			}
 		}
 		return isRetryable(err)
 	}, apiRetryAfter)
@@ -343,9 +347,8 @@ func (c *Client) Connect(ctx context.Context, sandboxID string, params ConnectPa
 		sandboxResp = resp.JSON201
 	}
 	sb := newSandbox(c, sandboxResp)
-	// Connect API 可能不返回 envdAccessToken，需要通过 GetSandbox 补充。
-	// envdAccessToken 用于 envd gRPC 认证，缺少时 PTY/命令执行等操作会静默失败。
-	if !sb.envdTokenLoaded {
+	// 连接响应中的令牌缺失或为空时，通过沙箱详情补查。未启用 Envd 认证的沙箱仍可连接。
+	if sandboxResp.EnvdAccessToken == nil || *sandboxResp.EnvdAccessToken == "" {
 		if tErr := sb.refreshEnvdToken(ctx); tErr != nil {
 			return nil, fmt.Errorf("connect sandbox %s: %w", sandboxID, tErr)
 		}
@@ -382,12 +385,16 @@ func (c *Client) retryCallWithPolicy(ctx context.Context, fn func() error, retry
 		if attempt >= maxRetries || !retryable(err) {
 			return err
 		}
-		d := backoffFn(attempt)
+		var serverDelay time.Duration
 		if retryAfter != nil {
 			if delay, ok := retryAfter(err); ok {
-				d = delay
+				if delay > maxSandboxRetryAfter {
+					return err
+				}
+				serverDelay = delay
 			}
 		}
+		d := max(backoffFn(attempt), serverDelay)
 		if d > 0 {
 			timer := time.NewTimer(d)
 			select {

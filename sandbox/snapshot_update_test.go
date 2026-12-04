@@ -259,26 +259,36 @@ func TestConnectDoesNotHideUnconfirmedColdBoot(t *testing.T) {
 func TestConnectHonorsRetryHeaders(t *testing.T) {
 	for _, tt := range []struct {
 		name        string
+		status      int
 		shouldRetry string
 		retryAfter  string
 		wantTimeout bool
+		wantRetry   bool
 	}{
 		{name: "explicit stop", shouldRetry: "false"},
+		{name: "explicit retry for rate limit", status: http.StatusTooManyRequests, shouldRetry: "true", wantRetry: true},
+		{name: "explicit retry for conflict", status: http.StatusConflict, shouldRetry: "true", wantRetry: true},
+		{name: "implicit conflict stops", status: http.StatusConflict},
 		{name: "delay exceeds limit", retryAfter: "3600"},
 		{name: "HTTP date exceeds retry limit", retryAfter: time.Now().UTC().Add(time.Hour).Format(http.TimeFormat)},
 		{name: "honor server delay", retryAfter: "2", wantTimeout: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var calls atomic.Int32
+			status := tt.status
+			if status == 0 {
+				status = http.StatusServiceUnavailable
+			}
 			mux := http.NewServeMux()
 			mux.HandleFunc("POST /v2/sandboxes/sb-1/connect", func(w http.ResponseWriter, r *http.Request) {
-				if calls.Add(1) > 1 {
-					t.Error("unexpected retry")
-				}
 				w.Header().Set("Content-Type", "application/json")
+				if calls.Add(1) > 1 {
+					_, _ = w.Write([]byte(`{"sandboxID":"sb-1","envdAccessToken":"token"}`))
+					return
+				}
 				w.Header().Set("Should-Retry", tt.shouldRetry)
 				w.Header().Set("Retry-After", tt.retryAfter)
-				w.WriteHeader(http.StatusServiceUnavailable)
+				w.WriteHeader(status)
 				_, _ = w.Write([]byte(`{"message":"unavailable"}`))
 			})
 			server := httptest.NewServer(mux)
@@ -291,14 +301,84 @@ func TestConnectHonorsRetryHeaders(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			_, err = c.Connect(ctx, "sb-1", ConnectParams{})
+			if tt.wantRetry {
+				require.NoError(t, err)
+				assert.EqualValues(t, 2, calls.Load())
+				return
+			}
 			if tt.wantTimeout {
 				require.ErrorIs(t, err, context.DeadlineExceeded)
 			} else {
 				var apiErr *APIError
 				require.ErrorAs(t, err, &apiErr)
-				assert.Equal(t, http.StatusServiceUnavailable, apiErr.StatusCode)
+				assert.Equal(t, status, apiErr.StatusCode)
 			}
 			assert.EqualValues(t, 1, calls.Load())
+		})
+	}
+}
+
+func TestConnectWithEmptyEnvdTokenChecksSandboxDetails(t *testing.T) {
+	token := "fallback-token"
+	for _, tt := range []struct {
+		name, detail string
+		wantToken    *string
+	}{
+		{name: "secure sandbox", detail: `{"sandboxID":"sb-1","envdAccessToken":"fallback-token"}`, wantToken: &token},
+		{name: "sandbox without Envd authentication", detail: `{"sandboxID":"sb-1"}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var lookups atomic.Int32
+			mux := http.NewServeMux()
+			mux.HandleFunc("POST /v2/sandboxes/sb-1/connect", func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"sandboxID":"sb-1","envdAccessToken":""}`))
+			})
+			mux.HandleFunc("GET /sandboxes/sb-1", func(w http.ResponseWriter, r *http.Request) {
+				lookups.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tt.detail))
+			})
+			server := httptest.NewServer(mux)
+			defer server.Close()
+			c, err := NewClient(&Config{Endpoint: server.URL})
+			require.NoError(t, err)
+			sb, err := c.Connect(context.Background(), "sb-1", ConnectParams{})
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantToken, sb.envdAccessToken)
+			assert.EqualValues(t, 1, lookups.Load())
+		})
+	}
+}
+
+func TestInvalidEnvironmentVariableInjectionIsRejectedBeforeSending(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		edit func(*VariableInjection)
+		want string
+	}{
+		{name: "no secret name", edit: func(v *VariableInjection) { v.SecretName = "" }, want: "SecretName and SecretValue"},
+		{name: "no secret value", edit: func(v *VariableInjection) { v.SecretValue = "" }, want: "SecretName and SecretValue"},
+		{name: "no domains", edit: func(v *VariableInjection) { v.AllowedHosts = nil }, want: "at least one AllowedHosts entry"},
+		{name: "URL instead of domain", edit: func(v *VariableInjection) { v.AllowedHosts = []string{"https://example.com"} }, want: "exact domain names"},
+		{name: "port", edit: func(v *VariableInjection) { v.AllowedHosts = []string{"example.com:443"} }, want: "exact domain names"},
+		{name: "wildcard", edit: func(v *VariableInjection) { v.AllowedHosts = []string{"*.example.com"} }, want: "exact domain names"},
+		{name: "both locations disabled", edit: func(v *VariableInjection) { v.InjectionLocation = &VariableInjectionLocation{} }, want: "Header or Body"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				t.Error("invalid injections must not reach the server")
+				w.WriteHeader(http.StatusBadRequest)
+			}))
+			defer server.Close()
+			c, err := NewClient(&Config{Endpoint: server.URL})
+			require.NoError(t, err)
+			variable := &VariableInjection{SecretName: "DEMO_TOKEN", SecretValue: "example-secret", AllowedHosts: []string{"example.com"}}
+			tt.edit(variable)
+			injections := []SandboxInjectionSpec{{EnvironmentVariable: variable}}
+			_, err = c.CreateV2(context.Background(), CreateParams{TemplateID: "base", Injections: &injections})
+			require.ErrorContains(t, err, tt.want)
+			require.ErrorContains(t, c.UpdateInjections(context.Background(), "sb-1", injections), tt.want)
 		})
 	}
 }
@@ -405,7 +485,8 @@ func TestParseRetryAfter(t *testing.T) {
 		{name: "future HTTP date", value: now.Add(7 * time.Second).Format(http.TimeFormat), want: 7 * time.Second, ok: true},
 		{name: "past HTTP date", value: now.Add(-time.Second).Format(http.TimeFormat), ok: true},
 		{name: "invalid HTTP date", value: "invalid date"},
-		{name: "overflow", value: strings.Repeat("9", 100)},
+		{name: "overflow", value: strings.Repeat("9", 100), want: time.Duration(1<<63 - 1), ok: true},
+		{name: "malformed overflow", value: strings.Repeat("9", 100) + "x"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -428,22 +509,47 @@ func TestRetryAfterFromAPIError(t *testing.T) {
 	assert.False(t, ok)
 }
 
-func TestRetryCallWithPolicyRetryAfterOverridesBackoff(t *testing.T) {
-	retryMax := 1
-	c, err := NewClient(&Config{RetryMax: &retryMax, RetryBackoff: func(int) time.Duration { return 0 }})
-	require.NoError(t, err)
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-
-	calls := 0
-	err = c.retryCallWithPolicy(ctx, func() error {
-		calls++
-		return errors.New("retry")
-	}, func(error) bool {
-		return true
-	}, func(error) (time.Duration, bool) {
-		return time.Hour, true
-	})
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	assert.Equal(t, 1, calls)
+func TestSnapshotRetryAfterBounds(t *testing.T) {
+	for _, tt := range []struct {
+		name, retryAfter string
+		backoff          time.Duration
+		wantAPIError     bool
+	}{
+		{name: "honor server delay", retryAfter: "2"},
+		{name: "zero preserves backoff", retryAfter: "0", backoff: 2 * time.Second},
+		{name: "past date preserves backoff", retryAfter: "Wed, 21 Oct 2015 07:28:00 GMT", backoff: 2 * time.Second},
+		{name: "shorter delay preserves backoff", retryAfter: "1", backoff: 2 * time.Second},
+		{name: "far future date returns original error", retryAfter: time.Now().UTC().Add(time.Hour).Format(http.TimeFormat), wantAPIError: true},
+		{name: "overflow returns original error", retryAfter: strings.Repeat("9", 100), wantAPIError: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls atomic.Int32
+			mux := http.NewServeMux()
+			mux.HandleFunc("POST /sandboxes/sb-1/snapshots", func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Retry-After", tt.retryAfter)
+				w.WriteHeader(http.StatusRequestTimeout)
+				_, _ = w.Write([]byte(`{"code":408,"error_code":"snapshot_in_progress","message":"retry"}`))
+			})
+			server := httptest.NewServer(mux)
+			defer server.Close()
+			retries := 1
+			c, err := NewClient(&Config{
+				Endpoint: server.URL, RetryMax: &retries, RetryBackoff: func(int) time.Duration { return tt.backoff },
+			})
+			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			defer cancel()
+			_, err = c.CreateSnapshot(ctx, "sb-1", CreateSnapshotParams{IdempotencyKey: "snapshot-1"})
+			if tt.wantAPIError {
+				var apiErr *APIError
+				require.ErrorAs(t, err, &apiErr)
+				assert.Equal(t, "snapshot_in_progress", apiErr.Code)
+			} else {
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+			}
+			assert.EqualValues(t, 1, calls.Load())
+		})
+	}
 }

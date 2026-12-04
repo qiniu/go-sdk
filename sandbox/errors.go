@@ -91,9 +91,11 @@ func apiRetryAfter(err error) (time.Duration, bool) {
 
 func parseRetryAfter(value string, now time.Time) (time.Duration, bool) {
 	value = strings.TrimSpace(value)
-	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
-		if seconds < 0 || seconds > int64((1<<63-1)/int64(time.Second)) {
-			return 0, false
+	if value != "" && strings.Trim(value, "0123456789") == "" {
+		const maxDelay = time.Duration(1<<63 - 1)
+		seconds, err := strconv.ParseUint(value, 10, 64)
+		if err != nil || seconds > uint64(maxDelay/time.Second) {
+			return maxDelay, true
 		}
 		return time.Duration(seconds) * time.Second, true
 	}
