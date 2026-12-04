@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 7.33.0
 
 * 新增
   * 沙箱支持使用 `CreateV2` 创建启用 Envd 认证的实例，并在创建和连接时指定 CPU 核数。模板创建和查询支持 `MaxCPUCount`。
@@ -9,6 +9,8 @@
 * 行为
   * `CreateV2` 仅在服务端返回 `Should-Retry: true` 时重试，沿用相同的幂等键和请求体。`Connect` 也识别服务端的重试指示。v2 创建、连接和快照创建遇到超过 10 秒的服务端重试间隔时直接返回原错误，较短的间隔会保留本地退避。
   * 创建成功但获取 Envd 认证失败时，可从 `CreateSandboxError` 读取沙箱 ID 以便清理。
+* 相关 PR
+  * https://github.com/qiniu/go-sdk/pull/247
 
 ## 7.32.0 (2026-11-19)
 
