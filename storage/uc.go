@@ -647,7 +647,7 @@ func (m *BucketManager) AddCorsRules(bucket string, corsRules []CorsRule) error 
 	rules := make(set_bucket_cors_rules.CORSRules, 0, len(corsRules))
 	for _, rule := range corsRules {
 		rules = append(rules, set_bucket_cors_rules.CORSRule{
-			AllowedOrigin: rule.AllowedMethod,
+			AllowedOrigin: rule.AllowedOrigin,
 			AllowedMethod: rule.AllowedMethod,
 			AllowedHeader: rule.AllowedHeader,
 			ExposedHeader: rule.ExposedHeader,
