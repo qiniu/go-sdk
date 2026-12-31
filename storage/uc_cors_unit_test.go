@@ -10,6 +10,7 @@ import (
 
 	"github.com/qiniu/go-sdk/v7/auth"
 	"github.com/qiniu/go-sdk/v7/client"
+	"github.com/qiniu/go-sdk/v7/storagev2/resolver"
 	"github.com/stretchr/testify/require"
 )
 
@@ -38,7 +39,7 @@ func TestAddCorsRules(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"X-Reqid": {"test"}}, Body: io.NopCloser(strings.NewReader("{}")), Request: req}, nil
 	})
 	c := &client.Client{Client: &http.Client{Transport: transport}}
-	manager := NewBucketManagerEx(auth.New("fake-ak", "fake-sk"), &Config{}, c)
+	manager := NewBucketManagerExWithOptions(auth.New("fake-ak", "fake-sk"), &Config{}, c, BucketManagerOptions{Resolver: resolver.NewEmptyResolver()})
 	require.NoError(t, manager.AddCorsRules("testbucket", rules))
 	require.JSONEq(t, `[
    {"allowed_origin":["https://a.example","https://b.example"],"allowed_method":["GET","POST"],
